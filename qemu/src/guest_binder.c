@@ -829,6 +829,23 @@ static int life_on(void)
 }
 
 /*
+ * v0.55e: журнал жизни буферов переведён на уровни.
+ *   0 — выключен; 1 (по умолчанию) — только аномалии: принудительная выдача
+ *   блока из карантина ('H'), освобождение ('F') и ответы ('R'); обычные
+ *   получения ('G') пишутся каждый четвёртый раз; 2 — писать всё, как в v0.55d.
+ * На телефоне 2026-12-16 при v0.55d вышло 495 событий на цикл запуска, и сам
+ * журнал (запись на диск идёт с горячего пути транзакции) сдвигал момент падения.
+ */
+static int life_level(void)
+{
+    const char *v = getenv("GUEST_BINDER_LIFE");
+    if (!v || !*v) return 1;
+    if (*v == '0') return 0;
+    if (*v == '2') return 2;
+    return 1;
+}
+
+/*
  * v0.55d: строку кладём в буфер файла и НЕ сбрасываем на каждой записи —
  * сброс один раз на пачку (см. life_dump_since). В v0.55c каждая строка
  * заканчивалась fflush, то есть отдельным write() на горячем пути
@@ -880,12 +897,16 @@ static void life_ev(char ev, uint64_t off, uint64_t gaddr,
                     uint32_t dsz, uint32_t osz, uint32_t code, uint32_t flags)
 {
     static int banner;
+    int lvl;
     if (!life_on() || !g_blog)
         return;
+    lvl = life_level();
+    if (lvl < 2 && ev == 'G' && (g_life_seq & 3u) != 0)
+        return;                      /* v0.55e: 'G' только каждый четвёртый */
     if (!banner) {
         banner = 1;
-        bwarn("binder: v0.55d-life — журнал буферов включён "
-              "(GUEST_BINDER_LIFE=0 выключает)");
+        bwarn("binder: v0.55e-life — журнал буферов включён, уровень %d "
+              "(GUEST_BINDER_LIFE=0 выкл, =2 всё)", lvl);
     }
     unsigned seq = __sync_fetch_and_add(&g_life_seq, 1);
     struct gb_life *e = &g_life[seq % GB_LIFE_N];
