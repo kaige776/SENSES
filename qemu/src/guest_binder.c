@@ -48,6 +48,7 @@
 #include "user-internals.h"
 #include "user-mmap.h"
 
+#include <fcntl.h>
 #include <pthread.h>
 #include <poll.h>
 #include <sys/syscall.h>
@@ -110,16 +111,22 @@ static void blog_init(void)
 #define GB_FRAME_N 8
 struct gb_frame {
     unsigned long long tptr, cookie;
-    unsigned pid, code, dsize;
+    /* v0.55g: гостевые адреса буфера и массива смещений + длина этого массива.
+     * Без них «dsize=84» ничего не говорит о том, какие объекты лежат в Parcel. */
+    unsigned long long gbuf, goff;
+    unsigned pid, code, dsize, osz;
     char kind;
-    unsigned char head[32];
+    unsigned char head[64];
+    unsigned char offs[32];
 };
 static struct gb_frame g_frames[GB_FRAME_N];
 static unsigned g_fidx;
 static unsigned g_align_warn;
 
 static void gb_frame_note(char kind, unsigned long long tptr, unsigned long long cookie,
-                          unsigned code, unsigned pid, unsigned dsize, const void *buf)
+                          unsigned code, unsigned pid, unsigned dsize, const void *buf,
+                          unsigned osz, const void *offs,
+                          unsigned long long gbuf, unsigned long long goff)
 {
     struct gb_frame *f = &g_frames[g_fidx % GB_FRAME_N];
 
@@ -131,8 +138,16 @@ static void gb_frame_note(char kind, unsigned long long tptr, unsigned long long
     f->code = code;
     f->pid = pid;
     f->dsize = dsize;
+    f->osz = osz;
+    f->gbuf = gbuf;
+    f->goff = goff;
     if (buf && dsize) {
         memcpy(f->head, buf, dsize < sizeof f->head ? dsize : sizeof f->head);
+    }
+    /* v0.55g: первые 8 смещений объектов — по ним видно, куда именно указывает
+     * каждый объект в Parcel, и лежит ли указатель по слову. */
+    if (offs && osz) {
+        memcpy(f->offs, offs, osz < sizeof f->offs ? osz : sizeof f->offs);
     }
     if (((tptr | cookie) & 3ULL) && g_align_warn < 20) {
         g_align_warn++;
@@ -2129,7 +2144,10 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
         tr.data.ptr.offsets = h2g((uint8_t *)buf + gdsz);
     gb_frame_note(h->type == SB_R_TRANSACTION ? 'R' : 'G',
                   (unsigned long long)tr.target.ptr, (unsigned long long)tr.cookie,
-                  (unsigned)m->code, (unsigned)m->sender_pid, (unsigned)gdsz, buf);
+                  (unsigned)m->code, (unsigned)m->sender_pid, (unsigned)gdsz, buf,
+                  (unsigned)gosz, (const void *)((const uint8_t *)buf + gdsz),
+                  (unsigned long long)tr.data.ptr.buffer,
+                  (unsigned long long)tr.data.ptr.offsets);
         // v0.55c: блок ушёл гостю — запоминаем, что именно он получил.
         life_ev(h->type == SB_R_REPLY ? 'R' : 'G',
                 (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)tr.data.ptr.buffer,
@@ -3651,4 +3669,109 @@ void guest_binder_close(int fd)
         proto_check_reject(s);      // ★ версию спросили и описатель закрыли, ничего не сделав — отказ
         binder_close_fake(s);
     }
+}
+
+
+/*
+ * v0.55g: отчёт о падении гостя — ОДНИМ write.
+ *
+ * Прошлый дамп шёл в stderr построчно, рядом лил -strace и писали другие потоки
+ * гостя, и строки регистров выходили перемешанными с «getuid32(...)». Здесь всё
+ * тело собирается в буфер и уходит одним системным вызовом в отдельный файл
+ * (GB_QDUMP), поэтому читать его можно машинно, не разбирая мусор.
+ */
+static void gb_report_emit(const char *body, size_t len)
+{
+    const char *path = getenv("GB_QDUMP");
+    int fd;
+
+    if (path && *path) {
+        fd = open(path, O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            size_t off = 0;
+            while (off < len) {
+                ssize_t w = write(fd, body + off, len - off);
+                if (w <= 0) {
+                    break;
+                }
+                off += (size_t)w;
+            }
+            close(fd);
+            return;
+        }
+    }
+    fwrite(body, 1, len, stderr);
+    fflush(stderr);
+}
+
+static void gb_hex(char *dst, size_t cap, const unsigned char *p, size_t n)
+{
+    size_t i, o = 0;
+
+    for (i = 0; i < n && o + 2 < cap; i++) {
+        o += (size_t)snprintf(dst + o, cap - o, "%02x", p[i]);
+    }
+    dst[o] = 0;
+}
+
+#define GB_APP(...)                                                       \
+    do {                                                                  \
+        int _r = snprintf(body + off, sizeof body - off, __VA_ARGS__);    \
+        if (_r > 0) {                                                     \
+            off += (size_t)_r;                                            \
+            if (off >= sizeof body) {                                     \
+                off = sizeof body - 1;                                    \
+            }                                                             \
+        }                                                                 \
+    } while (0)
+
+void guest_binder_crash_report(int target_sig, int host_sig,
+                               unsigned long fault_addr, int fault_code,
+                               const unsigned int *regs, unsigned nregs,
+                               unsigned psr)
+{
+    static char body[32768];
+    char hex[192];
+    size_t off = 0;
+    unsigned n = g_fidx < GB_FRAME_N ? g_fidx : GB_FRAME_N;
+    unsigned i;
+    int j;
+
+    GB_APP("=== v0.55g crash-report pid=%d tid=%ld target_sig=%d host_sig=%d "
+           "si_addr=0x%08lx si_code=%d nregs=%u psr=0x%08x fidx=%u "
+           "align_warn=%u frames=%u ===\n",
+           (int)getpid(), (long)gettid(), target_sig, host_sig,
+           fault_addr, fault_code, nregs, psr, g_fidx, g_align_warn, n);
+
+    /* Регистры — по одному в строке, чтобы отчёт читался без парсера. */
+    for (i = 0; i < nregs && off + 48 < sizeof body; i++) {
+        GB_APP("reg R%02u=0x%08x\n", i, regs[i]);
+    }
+
+    /* ⚠️ Смещение — это адрес, а не «смещение»: у ARM младший бит несёт режим,
+     * поэтому и печатаем как есть, без правки. */
+    for (i = 0; i < n && off + 640 < sizeof body; i++) {
+        struct gb_frame *f = &g_frames[(g_fidx - n + i) % GB_FRAME_N];
+        size_t hl = f->dsize < (unsigned)sizeof f->head ? f->dsize : sizeof f->head;
+        size_t ol = f->osz < (unsigned)sizeof f->offs ? f->osz : sizeof f->offs;
+
+        GB_APP("binder[%u] %c pid=%u code=0x%x tptr=0x%llx cookie=0x%llx "
+               "dsize=%u osz=%u gbuf=0x%llx goff=0x%llx align=%d\n",
+               i, f->kind, f->pid, f->code, f->tptr, f->cookie, f->dsize,
+               f->osz, f->gbuf, f->goff, ((f->tptr | f->cookie) & 3ULL) ? 0 : 1);
+        gb_hex(hex, sizeof hex, f->head, hl);
+        GB_APP("  head=%s\n", hex);
+        gb_hex(hex, sizeof hex, f->offs, ol);
+        GB_APP("  offs=%s\n", hex);
+        GB_APP("  offw=");
+        for (j = 0; j < 8 && (size_t)(j * 4 + 4) <= ol && off + 24 < sizeof body; j++) {
+            unsigned int w;
+
+            memcpy(&w, f->offs + j * 4, 4);
+            GB_APP("0x%08x ", w);
+        }
+        GB_APP("\n");
+    }
+    GB_APP("=== end v0.55g ===\n");
+    gb_report_emit(body, off);
 }

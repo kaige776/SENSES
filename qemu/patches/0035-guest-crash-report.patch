@@ -1,9 +1,19 @@
---- a/linux-user/signal.c	2026-09-05 17:23:43.825495178 +0300
-+++ b/linux-user/signal.c	2026-09-05 17:23:43.826495178 +0300
-@@ -737,6 +737,92 @@
+--- a/linux-user/signal.c
++++ b/linux-user/signal.c
+@@ -726,6 +726,90 @@
      _exit(EXIT_FAILURE);
  }
  
++/*
++ * v0.55g: адрес и код отказа.
++ *
++ * siginfo живёт только в host_signal_handler; к dump_core_and_abort его уже нет,
++ * а без него отчёт «упал SIGSEGV» не отвечает на главный вопрос — КУДА писали.
++ * Складываем здесь, чтобы отчёт (patch 0035) читал готовое.
++ */
++static unsigned long gb_crash_fault_addr;
++static int gb_crash_fault_code = -1;
++
 +/*
 + * ★ Байты вокруг адреса — чтобы увидеть САМУ команду, передавшую управление.
 + *
@@ -27,12 +37,6 @@
 +
 +/*
 + * ★ Права страницы ГЛАЗАМИ ТРАНСЛЯТОРА — не то же самое, что в /proc/self/maps.
-+ *
-+ * Хозяйские отображения показывают, что сделал транслятор; гостевые права —
-+ * что он ОБЕЩАЛ гостю. Расхождение между ними и есть ответ на вопрос «почему
-+ * прыгнули туда, где ничего нет»: либо гость прыгнул в память, которой ему не
-+ * выдавали (тогда виноват гость), либо права ему выданы, а хозяйской памяти за
-+ * ними нет (тогда виноваты мы).
 + */
 +static const char *guest_guest_prot(unsigned long a)
 +{
@@ -52,15 +56,9 @@
 +/*
 + * ★★★ КУДА ИМЕННО УПАЛ ГОСТЬ.
 + *
-+ * Гостевые падения в стенде немы: debuggerd прошивки поднять нельзя (он читает
-+ * чужие регистры через ptrace, а под трансляцией регистры не те), тела процесса
-+ * нет, и всё, что видно, — строка «Fatal signal 11 (SIGSEGV) at 0x00000000».
-+ * По ней место не найти: адрес нуля говорит лишь «прыгнули в пустоту».
-+ *
-+ * А транслятор знает точно: у него в руках весь процессор гостя. Печатаем
-+ * регистры и, главное, разбираем PC и LR по отображениям — гостевые библиотеки
-+ * лежат в АДРЕСНОМ ПРОСТРАНСТВЕ САМОГО qemu, поэтому /proc/self/maps даёт имя
-+ * файла и смещение в нём. Дальше место находится обычным дизассемблером.
++ * Гостевые падения в стенде немы: debuggerd прошивки поднять нельзя, тела
++ * процесса нет. Транслятор знает точно: печатаем регистры и разбираем PC/LR по
++ * отображениям — библиотеки гостя лежат в адресном пространстве самого qemu.
 + */
 +static void guest_addr_where(const char *tag, unsigned long a)
 +{
@@ -93,19 +91,37 @@
  static G_NORETURN
  void dump_core_and_abort(CPUArchState *env, int target_sig)
  {
-@@ -770,6 +770,24 @@
+@@ -758,6 +842,41 @@
+         (void) fprintf(stderr, "qemu: uncaught target signal %d (%s) - %s\n",
              target_sig, strsignal(host_sig), "core dumped" );
      }
- 
++
 +    /* ★ Отчёт о падении гостя — до выхода, пока состояние ещё цело. */
++    /*
++     * v0.55g: тело отчёта пишется ОДНИМ write в отдельный файл (GB_QDUMP), а не
++     * в stderr. В stderr одновременно льёт -strace и другие потоки гостя, и
++     * прошлый дамп перемешивался с трассой посреди строки регистров (R01/R02/R04
++     * приходили испорченными текстом getuid32()). Один системный вызов — строки
++     * не рвутся, даже если рядом пишут.
++     */
++    {
++        extern void guest_binder_crash_report(int target_sig, int host_sig,
++                                              unsigned long fault_addr, int fault_code,
++                                              const unsigned int *regs, unsigned nregs,
++                                              unsigned psr);
++#ifdef TARGET_ARM
++        guest_binder_crash_report(target_sig, host_sig, gb_crash_fault_addr,
++                                  gb_crash_fault_code,
++                                  (const unsigned int *)env->regs, 16,
++                                  (unsigned)env->uncached_cpsr);
++#else
++        guest_binder_crash_report(target_sig, host_sig, gb_crash_fault_addr,
++                                  gb_crash_fault_code, NULL, 0, 0);
++#endif
++    }
 +    fprintf(stderr, "qemu: ★ гость упал, сигнал %d (%s); состояние процессора:\n",
 +            target_sig, strsignal(host_sig));
 +    cpu_dump_state(cpu, stderr, 0);
-+    /* v0.55f: последние кадры binder — что именно мы отдали гостю. */
-+    {
-+        extern void guest_binder_frames_dump(void);
-+        guest_binder_frames_dump();
-+    }
 +#ifdef TARGET_ARM
 +    /* ⚠️ У Thumb младший бит адреса — признак режима, а не часть адреса. */
 +    guest_addr_bytes("LR", (unsigned long)env->regs[14] & ~1UL, 16, 6);
@@ -114,7 +130,17 @@
 +    guest_addr_where("LR", (unsigned long)env->regs[14]);
 +#endif
 +    fflush(stderr);
-+
+ 
      preexit_cleanup(env, 128 + target_sig);
      die_with_signal(host_sig);
- }
+@@ -952,6 +1071,10 @@
+ 
+ static void host_signal_handler(int host_sig, siginfo_t *info, void *puc)
+ {
++    /* v0.55g: единственное место, где ещё доступна siginfo. */
++    gb_crash_fault_code = info ? info->si_code : -1;
++    gb_crash_fault_addr = (info && info->si_addr) ? (unsigned long)info->si_addr : 0UL;
++
+     CPUState *cpu = thread_cpu;
+     CPUArchState *env = cpu_env(cpu);
+     TaskState *ts = cpu->opaque;

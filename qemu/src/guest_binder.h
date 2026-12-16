@@ -23,6 +23,11 @@
 int guest_binder_try_open(const char *path, int flags, int *fd);
 /* v0.55f: дамп последних отданных гостю кадров binder */
 void guest_binder_frames_dump(void);
+/* v0.55g: отчёт о падении — одним write в GB_QDUMP (без перемешивания со strace) */
+void guest_binder_crash_report(int target_sig, int host_sig,
+                               unsigned long fault_addr, int fault_code,
+                               const unsigned int *regs, unsigned nregs,
+                               unsigned psr);
 int guest_binder_owns(int fd);
 int guest_binder_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret);
 int guest_binder_mmap(int fd, abi_ulong len, abi_ulong *addr);
