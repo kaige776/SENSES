@@ -53,15 +53,19 @@
 Лечение — ветка для ARM рядом с уже имеющейся веткой для Alpha, которая заведена
 по той же причине: там маска тоже приходит значением, только в первом доводе.
 
+★ x86-32 тоже. У i386-linux ровно та же сигнатура (OLD_SIGSUSPEND3: маска
+значением в третьем доводе, то есть в edx), и старый bionic для x86 зовёт её
+так же. Ветка поэтому общая для ARM и i386 (x86-64 этого вызова не имеет).
+
 --- a/linux-user/syscall.c
 +++ b/linux-user/syscall.c
 @@ -11100,6 +11100,28 @@
              abi_ulong mask = tswapal(arg1);
              set = &ts->sigsuspend_mask;
              target_to_host_old_sigset(set, &mask);
-+#elif defined(TARGET_ARM)
++#elif defined(TARGET_ARM) || (defined(TARGET_I386) && !defined(TARGET_X86_64))
 +            /*
-+             * ★ ARM: ядро выбирает OLD_SIGSUSPEND3 —
++             * ★ ARM и x86-32: ядро выбирает OLD_SIGSUSPEND3 —
 +             *   SYSCALL_DEFINE3(sigsuspend, int, unused1, int, unused2,
 +             *                   old_sigset_t, mask)
 +             * то есть маска приходит ЗНАЧЕНИЕМ в третьем доводе, а первые два

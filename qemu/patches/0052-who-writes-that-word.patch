@@ -27,7 +27,7 @@
 
 --- a/accel/tcg/user-exec.c
 +++ b/accel/tcg/user-exec.c
-@@ -108,9 +108,45 @@
+@@ -108,9 +108,48 @@
   * for some other kind of fault that should really be passed to the
   * guest, we'd end up in an infinite loop of retrying the faulting access.
   */
@@ -53,6 +53,8 @@
 +     * доступа гостевой PC ещё не разложен из хозяйского, и без этого в
 +     * журнал уйдёт адрес прошлого блока.
 +     */
++#ifdef TARGET_ARM
++    /* ARM-only: reads env->regs[] and looks for the `blx ip` signature. */
 +    if (guest_plog_on() && guest_addr >= 8) {
 +        abi_ptr sig = (guest_addr & ~3u) - 4;
 +
@@ -70,6 +72,7 @@
 +                     (unsigned long)env->regs[2], (unsigned long)env->regs[3]);
 +        }
 +    }
++#endif /* TARGET_ARM */
      switch (page_unprotect(guest_addr, host_pc)) {
      case 0:
          /*

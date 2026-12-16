@@ -53,6 +53,15 @@
 
 #include "guest_tls.h"
 
+/*
+ * ★ x86 (i386-linux-user) build: the legacy ARM TLS slot (0xffff0ff0) and the
+ * ARM decoder below make no sense for another guest architecture, so the whole
+ * body is ARM-only and every other target gets a stub that never handles the
+ * fault. The file stays in meson.build (six later patches reference it), only
+ * its contents depend on the target.
+ */
+#ifdef TARGET_ARM
+
 /* Страница помощников ядра и слово с версией — числа ядра, не наши. */
 #define KUSER_PAGE     0xffff0000u
 #define KUSER_TLS_SLOT 0xffff0ff0u
@@ -166,3 +175,12 @@ bool guest_tls_fault(CPUState *cs, uint64_t addr, int is_load, uintptr_t ra)
     env->regs[15] = pc + len;
     return true;
 }
+
+#else /* !TARGET_ARM */
+
+bool guest_tls_fault(CPUState *cs, uint64_t addr, int is_load, uintptr_t ra)
+{
+    return false;
+}
+
+#endif /* TARGET_ARM */

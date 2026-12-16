@@ -208,6 +208,9 @@ struct thr;
 
 struct sess {
     int used;
+    int proto;                 // версия протокола, названная гостю: 7 или 8 (0 — гость не спрашивал)
+    int ver_asked;             // гость спросил BINDER_VERSION
+    int engaged;               // после версии гость что-то сделал (mmap / ioctl) — т.е. принял её
     int fd_guest;              // конец A: его видит гость
     int fd_wake;               // конец B: наш, для будильника
     uint8_t *map;
@@ -307,6 +310,7 @@ struct thr {
     int completes;             // сколько BR_TRANSACTION_COMPLETE мы должны гостю
     int failed;                // сколько BR_FAILED_REPLY мы должны гостю
     int acks;                  // сколько подтверждений обработки ждём от демона
+    int wait_armed;            // SB_WAIT уже у демона, ответа на него ещё не читали (см. GUEST_BINDER_WAIT_EINTR)
     uint32_t iseq;             // номер последнего принятого сообщения от демона
     uint8_t *rx;               // растущий приёмный буфер: см. drecv
     uint32_t rxcap;
@@ -767,6 +771,143 @@ static void thrkey_init(void) { pthread_key_create(&g_thrkey, thr_free); }
 // Приёмные буферы транзакций живут в области, которую гость получил через mmap:
 // именно туда указывает data.ptr.buffer, и оттуда гость читает посылку, а потом
 // возвращает буфер командой BC_FREE_BUFFER.
+/*
+ * ★★★ v0.55c: журнал жизни буферов транзакций («binder-life»).
+ *
+ * Зачем. На телефоне 2026-12-15 v0.55b прошла дальше всех предыдущих сборок:
+ * systemReady отработал, поднялись com.android.phone и com.android.systemui, —
+ * и сразу после этого system_server умер:
+ *   --- SIGSEGV {si_signo=SIGSEGV, si_code=1, si_addr=0x00628f1c} ---
+ *   R00=00628f18  PC=a8114cca (JIT-кэш)  LR=a8216667 (libbinder.so+0x16667)
+ *   PC: 6845 4604 4628 … = `ldr r5,[r0,#4]`
+ *
+ * То есть Далвик читал поле по почти нулевому ГOCTEВOМУ адресу, которого у
+ * него уже не должно было быть. Такой адрес выдаёт ровно одно место — мы,
+ * когда отдаём гостю приёмный буфер (`tr.data.ptr.buffer`), а потом
+ * переиспользуем этот же блок под следующую транзакцию.
+ *
+ * У распределителя уже есть карантин (cool=16 выделений), но он считается в
+ * ВЫДЕЛЕНИЯХ, а не во времени: под нагрузкой systemReady шестнадцать
+ * выделений проходят за микросекунды, и блок возвращается гостю, который его
+ * ещё читает. Проверить это можно только одним способом — записать, какие
+ * блоки ушли гостю, какие вернулись и какие пришлось взять из карантина.
+ *
+ * Что пишем (префикс `binder-life:` в том же журнале, что и остальные
+ * предупреждения, чтобы штатный экспорт логов его точно забрал):
+ *   G — блок отдан гостю (off, gostevoy адрес, dsz/osz, код и флаги);
+ *   F — гость вернул блок через BC_FREE_BUFFER;
+ *   H — блок пришлось взять ИЗ КАРАНТИНА (гость мог не дочитать) — это и есть
+ *       главный подозреваемый, если он стоит перед падением;
+ *   X — гостевой адрес не нашёлся в учёте при BC_FREE_BUFFER.
+ *
+ * Выключатель: GUEST_BINDER_LIFE=0. Кольцо небольшое (256 записей), сброс на
+ * диск — раз в 128 записей, чтобы не сдвигать время на горячем пути.
+ */
+#define GB_LIFE_N 256
+
+struct gb_life {
+    uint32_t seq;
+    uint32_t pid, tid;
+    char     ev;
+    uint32_t dsz, osz;
+    uint32_t code, flags;
+    uint64_t off, gaddr;
+};
+
+static struct gb_life g_life[GB_LIFE_N];
+static unsigned g_life_seq;
+static unsigned g_life_dumped;   /* v0.55d: сколько записей уже отдано на диск */
+static int g_life_on = -1;
+
+static int life_on(void)
+{
+    if (g_life_on < 0) {
+        const char *v = getenv("GUEST_BINDER_LIFE");
+        g_life_on = !(v && *v == '0');
+    }
+    return g_life_on;
+}
+
+/*
+ * v0.55d: строку кладём в буфер файла и НЕ сбрасываем на каждой записи —
+ * сброс один раз на пачку (см. life_dump_since). В v0.55c каждая строка
+ * заканчивалась fflush, то есть отдельным write() на горячем пути
+ * транзакции; на телефоне это давало подряд сотни syscall'ов прямо перед
+ * падением и само по себе двигало время.
+ */
+static void life_emit(const struct gb_life *e)
+{
+    if (!e->ev || !g_blog)
+        return;
+    fprintf(g_blog, "binder-life: #%u %c pid=%u tid=%u off=0x%llx g=0x%llx "
+            "dsz=%u osz=%u код=%u флаги=0x%x\n",
+            e->seq, e->ev, e->pid, e->tid,
+            (unsigned long long)e->off, (unsigned long long)e->gaddr,
+            e->dsz, e->osz, e->code, e->flags);
+}
+
+/*
+ * v0.55d: на диск уходит ТОЛЬКО новое — записи, появившиеся с прошлого
+ * сброса. Раньше на каждые 128 событий печаталось всё кольцо (256 строк), то
+ * есть вдесятеро больше строк, чем событий, и каждый сброс — двести с лишним
+ * write() на горячем пути. Телефон 2026-12-16 показал, что после такого
+ * сброса падение приходит раньше, чем журнал успевает дописаться.
+ */
+static void life_dump_since(void)
+{
+    unsigned n = g_life_seq;
+    unsigned from = g_life_dumped;
+    if (n - from > GB_LIFE_N) from = n - GB_LIFE_N;
+    for (unsigned i = from; i < n; i++)
+        life_emit(&g_life[i % GB_LIFE_N]);
+    g_life_dumped = n;
+    if (g_blog)
+        fflush(g_blog);
+}
+
+static void life_dump(unsigned last)
+{
+    unsigned n = g_life_seq;
+    unsigned from = n > last ? n - last : 0;
+    for (unsigned i = from; i < n; i++)
+        life_emit(&g_life[i % GB_LIFE_N]);
+    g_life_dumped = n;
+    if (g_blog)
+        fflush(g_blog);
+}
+
+static void life_ev(char ev, uint64_t off, uint64_t gaddr,
+                    uint32_t dsz, uint32_t osz, uint32_t code, uint32_t flags)
+{
+    static int banner;
+    if (!life_on() || !g_blog)
+        return;
+    if (!banner) {
+        banner = 1;
+        bwarn("binder: v0.55d-life — журнал буферов включён "
+              "(GUEST_BINDER_LIFE=0 выключает)");
+    }
+    unsigned seq = __sync_fetch_and_add(&g_life_seq, 1);
+    struct gb_life *e = &g_life[seq % GB_LIFE_N];
+    e->seq   = seq;
+    e->pid   = (uint32_t)getpid();
+    e->tid   = (uint32_t)guest_gettid();
+    e->ev    = ev;
+    e->dsz   = dsz;
+    e->osz   = osz;
+    e->code  = code;
+    e->flags = flags;
+    e->off   = off;
+    e->gaddr = gaddr;
+    /*
+     * v0.55d: сброс раз в 16 записей, и только ДОБАВЛЕННОЕ. Хвост при падении
+     * теряется не больше 15 событий (в v0.55c терялось до 128), а объём
+     * записи на диск падает с двух строк на событие до одной.
+     */
+    if ((seq & 15u) == 15u)
+        life_dump_since();
+}
+
 static void *buf_alloc(struct sess *s, size_t size) {
     size = (size + 7) & ~(size_t)7;
     if (!size) size = 8;
@@ -795,6 +936,20 @@ static void *buf_alloc(struct sess *s, size_t size) {
         best = b;
         break;
     }
+    if (!best && hot) {
+        /*
+         * ★ Блок пришлось взять из карантина: других подходящих нет.
+         * Именно этот случай означает «гость ещё мог читать» — печатаем
+         * всегда, потому что он редкий и каждый такой раз под подозрением.
+         */
+        bwarn("binder-life: ★ ПРИНУДИТЕЛЬНО из карантина: off=%zu size=%zu "
+              "нужно=%zu dsz=%u osz=%u — гость мог не дочитать",
+              (size_t)hot->off, (size_t)hot->size, size,
+              hot->dsize, hot->osize);
+        life_ev('H', (uint64_t)hot->off, 0, hot->dsize, hot->osize, 0, 0);
+        best = hot;
+    }
+
     if (!best) best = hot;
     if (!best) { pthread_mutex_unlock(&s->lock); return NULL; }
     /* Отсчёт карантина ведём по выделениям, а не по времени: так он не зависит
@@ -1024,6 +1179,82 @@ static const char *binder_sess_dump(void) {
         n += snprintf(b + n, sizeof b - (size_t)n, " [%d]%s fd=%d", i,
                       g_sess[i].used ? "занят" : "свободен", g_sess[i].fd_guest);
     return b;
+}
+
+// ------------------------------------------------ согласование версии протокола (x86)
+//
+// ★ x86-32 гость (Android 7+) может ждать протокол 8 (64-битные binder_size_t/uintptr_t), а не 7. Сперва называем 7;
+// если гость ОТКАЗАЛСЯ (спросил версию и закрыл описатель, не сделав ни mmap, ни одного ioctl — libbinder/servicemanager
+// пишут «driver version differs from user space» и закрывают fd) — запоминаем это и дальше называем и ведём 8:
+// структуры и коды команд версии 8 (см. binder_proto.h), переходник на границе гостя. Запись лежит рядом с сокетом
+// демона в binder.proto, поэтому переживает перезапуск процессов гостя и самого образа.
+// ARM-сборка (2.3–7.x armeabi) этим не затрагивается: она всегда называет 7.
+#if defined(TARGET_I386)
+#define SB_V8_NEG 1
+#else
+#define SB_V8_NEG 0
+#endif
+
+static int g_proto_v8;            // 1 — гость уже отказался от 7
+static int g_proto_forced;        // GUEST_BINDER_PROTO=7|8 — согласование выключено
+
+static void proto_record_path(char *out, size_t n)
+{
+    out[0] = 0;
+    const char *sl = strrchr(g_binder, '/');
+    if (!sl) return;
+    snprintf(out, n, "%.*s/binder.proto", (int)(sl - g_binder), g_binder);
+}
+
+static void proto_load(void)
+{
+    static int done;
+    if (done) return;
+    done = 1;
+    if (!SB_V8_NEG) return;
+    const char *e = getenv("GUEST_BINDER_PROTO");
+    if (e && (*e == '7' || *e == '8')) {
+        g_proto_forced = 1;
+        g_proto_v8 = (*e == '8');
+        return;
+    }
+    char path[640];
+    proto_record_path(path, sizeof path);
+    if (!path[0]) return;
+    FILE *f = fopen(path, "r");
+    if (!f) return;
+    char line[64] = "";
+    if (fgets(line, sizeof line, f) && atoi(line) == 8) {
+        g_proto_v8 = 1;
+        glog("binder: по записи %s гость ждёт протокол 8 — называю 8", path);
+    }
+    fclose(f);
+}
+
+static int proto_want(void)
+{
+    proto_load();
+    return (SB_V8_NEG && g_proto_v8) ? 8 : 7;
+}
+
+// Описатель закрыт: если гость спрашивал версию 7 и ничего после этого не делал — это отказ.
+static void proto_check_reject(struct sess *s)
+{
+    if (!SB_V8_NEG || !s || !s->ver_asked || s->engaged) return;
+    if (s->proto != 7 || g_proto_forced) {
+        glog("binder: гость закрыл описатель, не приняв версию %d", s->proto);
+        return;
+    }
+    if (__atomic_exchange_n(&g_proto_v8, 1, __ATOMIC_ACQ_REL)) return;   // уже записано
+    glog("binder: ★ гость ОТКАЗАЛСЯ от протокола 7 — дальше называю и веду протокол 8 (64-битные структуры)");
+    char path[640];
+    proto_record_path(path, sizeof path);
+    if (!path[0]) return;
+    FILE *f = fopen(path, "w");
+    if (!f) { glog("binder: не могу записать %s: %s", path, strerror(errno)); return; }
+    fprintf(f, "8\n# гость (pid %d) отказался от протокола 7\n", (int)getpid());
+    fclose(f);
+    glog("binder: записано в %s", path);
 }
 
 static struct sess *sess_by_fd(int fd) {
@@ -1411,14 +1642,127 @@ static void bad_offsets(struct sess *s, const char *dir,
 
 // ------------------------------------------- сборка команд BR_* для гостя
 
-struct outbuf { uint8_t *p; size_t cap, len; };
+struct outbuf { uint8_t *p; size_t cap, len; int v8; };
 
-static int out_put(struct outbuf *o, uint32_t cmd, const void *body, size_t blen) {
+static int out_raw(struct outbuf *o, uint32_t cmd, const void *body, size_t blen) {
     if (o->len + 4 + blen > o->cap) return -1;         // не влезло — отдадим позже
     memcpy(o->p + o->len, &cmd, 4);
     o->len += 4;
     if (blen) { memcpy(o->p + o->len, body, blen); o->len += blen; }
     return 0;
+}
+
+// ★ Протокол 8: внутри всё 32-битное (версия 7), на границе с гостем — раскладка и коды версии 8.
+static int out_put(struct outbuf *o, uint32_t cmd, const void *body, size_t blen) {
+    if (!o->v8) return out_raw(o, cmd, body, blen);
+    switch (cmd) {
+    case BR_TRANSACTION: case BR_REPLY: {
+        const struct binder_transaction_data *a = (const struct binder_transaction_data *)body;
+        struct binder_transaction_data_v8 b;
+        memset(&b, 0, sizeof b);
+        b.target.ptr = a->target.ptr;
+        b.cookie = a->cookie;
+        b.code = a->code;
+        b.flags = a->flags;
+        b.sender_pid = (int32_t)a->sender_pid;
+        b.sender_euid = (uint32_t)a->sender_euid;
+        b.data_size = a->data_size;
+        b.offsets_size = a->offsets_size;
+        b.data.ptr.buffer = a->data.ptr.buffer;
+        b.data.ptr.offsets = a->data.ptr.offsets;
+        return out_raw(o, cmd == BR_TRANSACTION ? BR8_TRANSACTION : BR8_REPLY, &b, sizeof b);
+    }
+    case BR_INCREFS: case BR_ACQUIRE: case BR_RELEASE: case BR_DECREFS: case BR_ATTEMPT_ACQUIRE: {
+        const struct binder_ptr_cookie *a = (const struct binder_ptr_cookie *)body;
+        struct binder_ptr_cookie_v8 b = { .ptr = a->ptr, .cookie = a->cookie };
+        uint32_t c8 = cmd == BR_INCREFS ? BR8_INCREFS : cmd == BR_ACQUIRE ? BR8_ACQUIRE :
+                      cmd == BR_RELEASE ? BR8_RELEASE : cmd == BR_DECREFS ? BR8_DECREFS :
+                      BR8_ATTEMPT_ACQUIRE;
+        return out_raw(o, c8, &b, sizeof b);
+    }
+    case BR_DEAD_BINDER: case BR_CLEAR_DEATH_NOTIFICATION_DONE: {
+        uint32_t c32;
+        memcpy(&c32, body, 4);
+        uint64_t c = c32;
+        return out_raw(o, cmd == BR_DEAD_BINDER ? BR8_DEAD_BINDER : BR8_CLEAR_DEATH_NOTIFICATION_DONE,
+                       &c, sizeof c);
+    }
+    default:
+        return out_raw(o, cmd, body, blen);
+    }
+}
+
+// ★ Протокол 8: объект flat_binder_object у гостя 24 байта (внутри — 16), смещения — по 8 байт (внутри — по 4).
+static int v8_expand_ok(const binder_size_t *offs, size_t noff, size_t dsz) {
+    size_t prev = 0;
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t o = offs[i];
+        if ((o & 3) || o < prev || o > dsz || dsz - (size_t)o < sizeof(struct flat_binder_object)) return 0;
+        prev = (size_t)o + sizeof(struct flat_binder_object);
+    }
+    return 1;
+}
+
+// dst вмещает (dsz + noff*8) данных + noff*8 смещений. Данные: 16-байтные объекты -> 24-байтные.
+static void v8_expand(const uint8_t *src, size_t dsz, const binder_size_t *offs, size_t noff, uint8_t *dst) {
+    size_t sp = 0, dp = 0;
+    size_t ndsz = dsz + noff * 8;
+    uint64_t *no = (uint64_t *)(dst + ndsz);
+    for (size_t i = 0; i < noff; i++) {
+        size_t o = offs[i];
+        memcpy(dst + dp, src + sp, o - sp);
+        dp += o - sp;
+        struct flat_binder_object f;
+        memcpy(&f, src + o, sizeof f);
+        struct flat_binder_object_v8 n;
+        memset(&n, 0, sizeof n);
+        n.type = f.type;
+        n.flags = f.flags;
+        n.binder = f.binder;
+        n.cookie = f.cookie;
+        no[i] = dp;
+        memcpy(dst + dp, &n, sizeof n);
+        dp += sizeof n;
+        sp = o + sizeof f;
+    }
+    memcpy(dst + dp, src + sp, dsz - sp);
+}
+
+// Обратное: данные гостя (24-байтные объекты, смещения по 8 лежат сразу за данными в d) ->
+// внутренний вид (16-байтные, смещения по 8 для демона). Возвращает новый размер данных.
+static size_t v8_shrink(uint8_t *d, size_t dsz, size_t noff) {
+    const uint64_t *offs = (const uint64_t *)(d + dsz);
+    uint64_t *no = (uint64_t *)malloc(noff * 8);
+    uint8_t *tmp = (uint8_t *)malloc(dsz ? dsz : 1);
+    size_t sp = 0, dp = 0;
+    if (!no || !tmp) { free(no); free(tmp); return dsz; }
+    for (size_t i = 0; i < noff; i++) {
+        uint64_t o = offs[i];
+        if ((o & 3) || o < sp || o > dsz || dsz - (size_t)o < sizeof(struct flat_binder_object_v8)) {
+            free(no); free(tmp);
+            return dsz;                     // битое — оставляем как есть, проверка смещений ниже сообщит
+        }
+        memcpy(tmp + dp, d + sp, (size_t)o - sp);
+        dp += (size_t)o - sp;
+        struct flat_binder_object_v8 f;
+        memcpy(&f, d + o, sizeof f);
+        struct flat_binder_object n;
+        memset(&n, 0, sizeof n);
+        n.type = f.type;
+        n.flags = f.flags;
+        n.binder = (binder_uintptr_t)f.binder;
+        n.cookie = (binder_uintptr_t)f.cookie;
+        no[i] = dp;
+        memcpy(tmp + dp, &n, sizeof n);
+        dp += sizeof n;
+        sp = (size_t)o + sizeof f;
+    }
+    memcpy(tmp + dp, d + sp, dsz - sp);
+    dp += dsz - sp;
+    memcpy(d, tmp, dp);
+    memcpy(d + dp, no, noff * 8);
+    free(no); free(tmp);
+    return dp;
 }
 
 // Превращает сообщение демона в команды BR_*. 0 — успех, -1 — не влезло.
@@ -1653,6 +1997,31 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
                 }
             }
         }
+        // ★ Протокол 8: гость читает 24-байтные объекты и 8-байтные смещения — отдаём ему расширенную копию.
+        size_t gdsz = (size_t)m->data_size, gosz = osz_g;
+        if (s->proto == 8 && noff) {
+            const binder_size_t *go8 = (const binder_size_t *)((uint8_t *)buf + m->data_size);
+            if (v8_expand_ok(go8, noff, gdsz)) {
+                size_t nd = gdsz + noff * 8, no8 = noff * 8;
+                uint8_t *nb = (uint8_t *)buf_alloc(s, nd + no8);
+                if (!nb) {
+                    bwarn("binder: приёмный буфер (протокол 8) кончился (%zu байт)", nd + no8);
+                    buf_free(s, (uint64_t)(uintptr_t)buf);
+                    return out_put(o, BR_FAILED_REPLY, NULL, 0);
+                }
+                v8_expand((const uint8_t *)buf, gdsz, go8, noff, nb);
+                buf_note(s, nb, (uint32_t)nd, (uint32_t)no8);
+                buf_free(s, (uint64_t)(uintptr_t)buf);
+                buf = nb;
+                gdsz = nd;
+                gosz = no8;
+            } else {
+                bwarn("binder: приём (протокол 8) — смещения объектов не по порядку/битые, объекты не отдаю "
+                      "(код=%u данные=%zu смещений=%zu)", (unsigned)m->code, gdsz, noff);
+                gosz = 0;
+                buf_note(s, buf, (uint32_t)gdsz, 0);   // разметка смещений неверна для протокола 8 — ссылок при возврате не снимаем
+            }
+        }
         struct binder_transaction_data tr;
         memset(&tr, 0, sizeof tr);
         tr.target.ptr = (h->type == SB_R_TRANSACTION) ? m->node_ptr : 0;
@@ -1661,11 +2030,15 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
         tr.flags = m->flags;
         tr.sender_pid = (pid_t)m->sender_pid;
         tr.sender_euid = (uid_t)m->sender_euid;
-        tr.data_size = (binder_size_t)m->data_size;
-        tr.offsets_size = (binder_size_t)osz_g;
+        tr.data_size = (binder_size_t)gdsz;
+        tr.offsets_size = (binder_size_t)gosz;
         // ★ Гостю отдаём ГОСТЕВЫЕ адреса.
         tr.data.ptr.buffer = h2g(buf);
-        tr.data.ptr.offsets = h2g((uint8_t *)buf + m->data_size);
+        tr.data.ptr.offsets = h2g((uint8_t *)buf + gdsz);
+        // v0.55c: блок ушёл гостю — запоминаем, что именно он получил.
+        life_ev(h->type == SB_R_REPLY ? 'R' : 'G',
+                (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)tr.data.ptr.buffer,
+                (uint32_t)gdsz, (uint32_t)gosz, (uint32_t)m->code, (uint32_t)m->flags);
         uint32_t cmd = (h->type == SB_R_TRANSACTION) ? BR_TRANSACTION : BR_REPLY;
         if (out_put(o, cmd, &tr, sizeof tr) < 0) { buf_free(s, (uint64_t)(uintptr_t)buf); return -1; }
         /*
@@ -1706,6 +2079,34 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
         bwarn("binder: непонятное сообщение демона %u", h->type);
         return 0;
     }
+}
+
+/*
+ * ★ GUEST_BINDER_WAIT_EINTR=1 — ожидание работы, которое сигнал гостя прерывает.
+ *
+ * Симптом (прошивки до 1.0, JamVM — runtime.vm=jam). JamVM останавливает потоки
+ * для сборки мусора сигналом SIGUSR1 (pthread_kill) и ждёт, пока обработчик
+ * сработает. Главный поток системного процесса в этот миг стоит в ожидании работы
+ * внутри BINDER_WRITE_READ — а там recvmsg повторяется при EINTR (см. drecv),
+ * и транслятор не возвращается в гостя, чтобы доставить сигнал. Поток сборки
+ * крутится на нём вечно («spinning on suspend»), виртуальная машина встаёт,
+ * ActivityManager не запускает рабочий стол. Настоящий драйвер binder прерывается
+ * сигналом; Dalvik останавливает потоки опросом и этого не замечал.
+ *
+ * Решение. В режиме GUEST_BINDER_WAIT_EINTR=1 ожидание работы — один poll без
+ * повтора при EINTR. Прервали — гостю отдаётся BR_NOOP (libbinder его пропускает
+ * и заходит снова), транслятор доставляет сигнал на пути в гостя, а SB_WAIT,
+ * ушедший демону, остаётся «взведённым» (t->wait_armed): следующий заход новый
+ * SB_WAIT НЕ шлёт, а читает ответ на прежний — демон по-прежнему видит
+ * ровно одно ожидание потока, как в drecv. Без переменной всё как было.
+ * Возврат: -3 — прервано сигналом, ничего не прочитано.
+ */
+static int drecv_intr(struct thr *t, uint8_t **bufp, size_t cap, int *fds, int *nfds)
+{
+    struct pollfd pf = { .fd = t->fd, .events = POLLIN };
+    int pr = poll(&pf, 1, -1);
+    if (pr < 0) return errno == EINTR ? -3 : -1;
+    return drecv(t, bufp, cap, fds, nfds);
 }
 
 /*
@@ -1778,7 +2179,8 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
             size_t dsz = (size_t)tr->data_size;
             // ★ У 32-битного гостя элемент массива смещений 4 байта, а протокол
             // демона несёт 8-байтные: пересчитываем на границе.
-            size_t noff = (size_t)tr->offsets_size / sizeof(binder_size_t);
+            const size_t osw = (s && s->proto == 8) ? 8 : sizeof(binder_size_t);   // ширина элемента массива смещений у гостя
+            size_t noff = (size_t)tr->offsets_size / osw;
             size_t osz = noff * 8;
             uint32_t blen = (uint32_t)(sizeof(struct sb_txn) + dsz + osz);
             uint8_t *b = (uint8_t *)malloc(blen);
@@ -1808,12 +2210,12 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
             // Настоящий драйвер так себя не ведёт: binder_transaction() делает
             // copy_from_user и на отказе идёт в err_copy_data_failed, отвечая
             // отправителю BR_FAILED_REPLY. Делаем ровно это.
-            binder_size_t *rawoff = NULL;
+            uint8_t *rawoff = NULL;
             int ok = guest_read(b + sizeof *m, (abi_ulong)tr->data.ptr.buffer, dsz);
             if (ok && noff) {
-                rawoff = (binder_size_t *)malloc(noff * sizeof(binder_size_t));
+                rawoff = (uint8_t *)malloc(noff * osw);
                 ok = rawoff && guest_read(rawoff, (abi_ulong)tr->data.ptr.offsets,
-                                          noff * sizeof(binder_size_t));
+                                          noff * osw);
             }
             if (!ok) {
                 const uint8_t *pool = s ? s->map : NULL;
@@ -1833,8 +2235,14 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
             }
             if (noff) {
                 uint64_t *wo = (uint64_t *)(b + sizeof *m + dsz);
-                for (size_t i = 0; i < noff; i++) wo[i] = rawoff[i];
+                for (size_t i = 0; i < noff; i++)
+                    wo[i] = (osw == 8) ? ((const uint64_t *)rawoff)[i] : ((const binder_size_t *)rawoff)[i];
                 free(rawoff);
+                if (osw == 8) {                   // ★ протокол 8: 24-байтные объекты -> внутренние 16-байтные
+                    dsz = v8_shrink(b + sizeof *m, dsz, noff);
+                    m->data_size = dsz;
+                    blen = (uint32_t)(sizeof(struct sb_txn) + dsz + osz);
+                }
             }
             /*
              * ★★★★★ ПРОБА «ОТВЕТ-УКАЗАТЕЛЬ» НА СТОРОНЕ ОТПРАВИТЕЛЯ.
@@ -2073,6 +2481,9 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
             memcpy(&gaddr, w + off, 4);
             off += 4;
             uint64_t addr = (uint64_t)(uintptr_t)g2h_untagged(gaddr);
+            // v0.55c: гость вернул блок — фиксируем, чтобы отличить честный
+            // возврат от принудительного переиспользования (см. 'H').
+            life_ev('F', addr, (uint64_t)gaddr, 0, 0, 0, 0);
             // ★★★ Отдать ссылки, которые демон завёл на объекты этой посылки.
             //
             // Настоящий драйвер при освобождении буфера проходит по его
@@ -2099,41 +2510,43 @@ static size_t bc_process(struct thr *t, struct sess *s, const uint8_t *w, size_t
             static int nofree = -1;
             if (nofree < 0) { const char *e = getenv("GUEST_NO_FREEBUF"); nofree = (e && *e == '1'); }
             uint32_t dsz = 0, osz = 0;
-            if (!nofree && buf_take(s, addr, &dsz, &osz) && osz >= sizeof(binder_size_t)) {
+            const int fb8 = (s && s->proto == 8);
+            const size_t fosw = fb8 ? 8 : sizeof(binder_size_t);
+            const size_t ffsz = fb8 ? sizeof(struct flat_binder_object_v8) : sizeof(struct flat_binder_object);
+            if (!nofree && buf_take(s, addr, &dsz, &osz) && osz >= fosw) {
                 const uint8_t *base = (const uint8_t *)(uintptr_t)addr;
-                // Смещения в гостевом буфере лежат 4-байтными: мы сами их такими
-                // и положили при приёме.
-                const binder_size_t *offs = (const binder_size_t *)(base + dsz);
-                for (uint64_t i = 0; i < osz / sizeof(binder_size_t); i++) {
-                    if (!obj_off_ok(offs[i], (size_t)dsz)) break;
-                    const struct flat_binder_object *fo =
-                        (const struct flat_binder_object *)(base + offs[i]);
-                    if (fo->type == BINDER_TYPE_BINDER || fo->type == BINDER_TYPE_WEAK_BINDER) {
-                        /*
-                         * ★★★ Р-134: свой объект вернулся «домой» — демон держит его узел, пока мы не
-                         * дочитали посылку (как драйвер: binder_inc_node при переводе, снятие — здесь же,
-                         * в binder_transaction_buffer_release). Прежде ссылки тут не заводилось, и демон
-                         * отпускал объект, пока посылка ещё ждала очереди: system_server удалял маркер
-                         * службы и читал его адрес из serviceDoneExecuting — SIGBUS в RefBase::incStrong.
-                         * ptr/cookie — как в объекте (32-битные, расширяем нулями, как узел у демона).
-                         */
+                for (uint64_t i = 0; i < osz / fosw; i++) {
+                    uint64_t offi;
+                    if (fb8) memcpy(&offi, base + dsz + i * 8, 8);
+                    else { binder_size_t o4; memcpy(&o4, base + dsz + i * 4, 4); offi = o4; }
+                    if ((offi & 3) || offi > dsz || dsz - (size_t)offi < ffsz) break;
+                    uint32_t otype, ohandle;
+                    uint64_t obinder, ocookie;
+                    memcpy(&otype, base + offi, 4);
+                    memcpy(&ohandle, base + offi + 8, 4);
+                    if (fb8) { memcpy(&obinder, base + offi + 8, 8); memcpy(&ocookie, base + offi + 16, 8); }
+                    else {
+                        binder_uintptr_t b4, c4;
+                        memcpy(&b4, base + offi + 8, 4); memcpy(&c4, base + offi + 12, 4);
+                        obinder = b4; ocookie = c4;
+                    }
+                    if (otype == BINDER_TYPE_BINDER || otype == BINDER_TYPE_WEAK_BINDER) {
                         struct sb_ptr_cookie nf = {
-                            .op = (fo->type == BINDER_TYPE_BINDER) ? 1u : 0u,
-                            .ptr = (uint64_t)fo->binder,
-                            .cookie = (uint64_t)fo->cookie,
+                            .op = (otype == BINDER_TYPE_BINDER) ? 1u : 0u,
+                            .ptr = obinder,
+                            .cookie = ocookie,
                         };
                         dsend(t, SB_NODE_FREE, &nf, sizeof nf, NULL, 0);
                         continue;
                     }
-                    if (fo->type != BINDER_TYPE_HANDLE && fo->type != BINDER_TYPE_WEAK_HANDLE)
+                    if (otype != BINDER_TYPE_HANDLE && otype != BINDER_TYPE_WEAK_HANDLE)
                         continue;   // описатель — ссылки не заводилось
-                    struct sb_ref r = { .op = (fo->type == BINDER_TYPE_HANDLE)
+                    struct sb_ref r = { .op = (otype == BINDER_TYPE_HANDLE)
                                                 ? SB_REF_RELEASE_BUF : SB_REF_DECREFS_BUF,
-                                         .handle = fo->handle };
+                                         .handle = ohandle };
                     dsend(t, SB_REF, &r, sizeof r, NULL, 0);
                 }
             }
-            /* ★ Чужая транзакция закончена — см. пометку в msg_to_br. */
             for (int k = 0; k < t->in_txn; k++) {
                 if (t->inbuf[k] != addr) continue;
                 for (int j = k + 1; j < t->in_txn; j++) {
@@ -2511,6 +2924,9 @@ static int rescue_possible(const struct thr *t) {
  */
 static int gone_errno(struct sess *s) { return (s && s->closing) ? EBADF : ENOTCONN; }
 
+// ★ Протокол 8: командный буфер уже переведён в 32-битный вид и лежит в куче хозяина (указатель не влезает в 32 бита).
+static __thread const uint8_t *g_wbuf_ov;
+
 static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_read *bwr) {
     if (g_verbose) glog("binder: WR вход tid=%d запись=%llu чтение=%llu", gettid(),
                         (unsigned long long)bwr->write_size, (unsigned long long)bwr->read_size);
@@ -2535,7 +2951,9 @@ static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_
     if (bwr->write_size) {
         int unsup;
         uint32_t unsup_cmd;
-        size_t used = bc_process(t, s, (const uint8_t *)(uintptr_t)bwr->write_buffer,
+        const uint8_t *wbuf = g_wbuf_ov ? g_wbuf_ov
+                                         : (const uint8_t *)g2h_untagged((abi_ulong)bwr->write_buffer);
+        size_t used = bc_process(t, s, wbuf,
                                  (size_t)bwr->write_size, &unsup, &unsup_cmd);
         // ★ Р-143: неподдержанная драйвером команда — EINVAL, как у ядра, без чтения.
         if (unsup) return bc_unsupported(bwr, used, unsup_cmd);
@@ -2550,7 +2968,7 @@ static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_
         if (used != (size_t)bwr->write_size) {
             uint32_t bad = 0;
             if (used + 4 <= (size_t)bwr->write_size)
-                memcpy(&bad, (const uint8_t *)(uintptr_t)bwr->write_buffer + used, 4);
+                memcpy(&bad, wbuf + used, 4);
             bwarn("binder: ★★★ КОМАНДНЫЙ БУФЕР РАЗОБРАН НЕ ДО КОНЦА: %zu из %llu байт, "
                   "первое непонятое слово 0x%x — ОСТАТОК ПРОПАДЁТ",
                   used, (unsigned long long)bwr->write_size, (unsigned)bad);
@@ -2560,8 +2978,8 @@ static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_
     bwr->read_consumed = 0;
     if (!bwr->read_size) return 0;
 
-    struct outbuf o = { .p = (uint8_t *)(uintptr_t)bwr->read_buffer,
-                        .cap = (size_t)bwr->read_size, .len = 0 };
+    struct outbuf o = { .p = (uint8_t *)g2h_untagged((abi_ulong)bwr->read_buffer),
+                        .cap = (size_t)bwr->read_size, .len = 0, .v8 = (s->proto == 8) };
     int more = 0, from_daemon = 0, waited = 0;
 
     // ⚠️ Отложенное отдаём НЕ здесь, а после наших подтверждений: в буфере
@@ -2589,10 +3007,12 @@ static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_
         struct sb_hdr wh = { .len = sizeof wh, .type = SB_WAIT,
                               .tid = (uint32_t)gettid(), .flags = SB_F_MAGIC };
         waited = 1;
-        if (t->fd < 0 || write(t->fd, &wh, sizeof wh) != (ssize_t)sizeof wh) { errno = gone_errno(s); return -1; }
+        /* GUEST_BINDER_WAIT_EINTR: ожидание, прерванное сигналом, ещё взведено у демона — второй SB_WAIT не шлём (см. drecv_intr). */
+        if (!t->wait_armed && (t->fd < 0 || write(t->fd, &wh, sizeof wh) != (ssize_t)sizeof wh)) { errno = gone_errno(s); return -1; }
         uint8_t stackmsg[SB_PEND], *msg = stackmsg;
         int fds[SB_MAXFDS], nfds = 0;
         int n = drecv_to(t, &msg, sizeof stackmsg, fds, &nfds, 30000, "жду подтверждение посылки");
+        if (n >= 0) t->wait_armed = 0;
         if (n == -2) {
             // Подтверждения нет полминуты. Считаем посылку принятой: гостю
             // отдадим BR_TRANSACTION_COMPLETE и он пойдёт дальше. Опоздавшее
@@ -2693,14 +3113,30 @@ static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_
         struct sb_hdr wh = { .len = sizeof wh, .type = SB_WAIT,
                               .tid = (uint32_t)gettid(), .flags = SB_F_MAGIC };
         waited = 1;
-        if (t->fd < 0 || write(t->fd, &wh, sizeof wh) != (ssize_t)sizeof wh) {
+        /* ★ GUEST_BINDER_WAIT_EINTR: прежний SB_WAIT ещё у демона — второй не шлём (см. drecv_intr). */
+        if (!t->wait_armed &&
+            (t->fd < 0 || write(t->fd, &wh, sizeof wh) != (ssize_t)sizeof wh)) {
             errno = gone_errno(s);
             return -1;
         }
+        static int eintr_wait = -1;
+        if (eintr_wait < 0) {
+            const char *e = getenv("GUEST_BINDER_WAIT_EINTR");
+            eintr_wait = e && *e && *e != '0';
+        }
+        t->wait_armed = eintr_wait && !rescue;   /* только ожидание, которое мы умеем прервать */
         uint8_t stackmsg[SB_PEND], *msg = stackmsg;
         int fds[SB_MAXFDS], nfds = 0;
         int n;
-        if (rescue) {
+        if (eintr_wait && !rescue) {
+            n = drecv_intr(t, &msg, sizeof stackmsg, fds, &nfds);
+            if (n == -3) {
+                /* прервано сигналом гостя: BR_NOOP, SB_WAIT остаётся взведённым */
+                out_put(&o, BR_NOOP, NULL, 0);
+                break;
+            }
+            t->wait_armed = 0;
+        } else if (rescue) {
             n = drecv_to(t, &msg, sizeof stackmsg, fds, &nfds, GUEST_STUCK_MS, "жду работу");
             if (n == -2) {
                 /*
@@ -2829,15 +3265,126 @@ static int binder_write_read(struct thr *t, struct sess *s, struct binder_write_
     return 0;
 }
 
+// ★ Протокол 8: командный поток гостя (64-битные структуры, свои коды) -> внутренний 32-битный вид.
+struct cmap { uint32_t *cv, *ov; size_t n; };
+
+static uint8_t *bc_v8_to_v7(const uint8_t *in, size_t n, size_t *outn, struct cmap *m) {
+    uint8_t *out = (uint8_t *)malloc(n + 8);
+    m->cv = (uint32_t *)malloc((n / 4 + 2) * sizeof(uint32_t));
+    m->ov = (uint32_t *)malloc((n / 4 + 2) * sizeof(uint32_t));
+    m->n = 0;
+    if (!out || !m->cv || !m->ov) { free(out); free(m->cv); free(m->ov); return NULL; }
+    size_t off = 0, ol = 0;
+    int stop = 0;
+    while (!stop && off + 4 <= n) {
+        uint32_t cmd;
+        memcpy(&cmd, in + off, 4);
+        m->cv[m->n] = (uint32_t)ol; m->ov[m->n] = (uint32_t)off; m->n++;
+        size_t psz;                 // размер нагрузки у гостя
+        if (cmd == BC8_TRANSACTION || cmd == BC8_REPLY) psz = sizeof(struct binder_transaction_data_v8);
+        else if (cmd == BC8_FREE_BUFFER || cmd == BC8_DEAD_BINDER_DONE) psz = 8;
+        else if (cmd == BC8_INCREFS_DONE || cmd == BC8_ACQUIRE_DONE || cmd == BC8_ATTEMPT_ACQUIRE) psz = 16;
+        else if (cmd == BC8_REQUEST_DEATH || cmd == BC8_CLEAR_DEATH) psz = sizeof(struct binder_handle_cookie_v8);
+        else if (cmd == BC_ACQUIRE_RESULT || cmd == BC_INCREFS || cmd == BC_ACQUIRE ||
+                 cmd == BC_RELEASE || cmd == BC_DECREFS) psz = 4;
+        else if (cmd == BC_REGISTER_LOOPER || cmd == BC_ENTER_LOOPER || cmd == BC_EXIT_LOOPER) psz = 0;
+        else { memcpy(out + ol, &cmd, 4); ol += 4; off += 4; stop = 1; break; }   // незнакомая: bc_process отдаст EINVAL
+        if (off + 4 + psz > n) { m->n--; stop = 1; break; }                       // усечённая — остаток не трогаем
+        const uint8_t *pl = in + off + 4;
+        if (cmd == BC8_TRANSACTION || cmd == BC8_REPLY) {
+            struct binder_transaction_data_v8 a;
+            memcpy(&a, pl, sizeof a);
+            struct binder_transaction_data b;
+            memset(&b, 0, sizeof b);
+            b.target.ptr = (binder_uintptr_t)a.target.ptr;
+            b.cookie = (binder_uintptr_t)a.cookie;
+            b.code = a.code; b.flags = a.flags;
+            b.sender_pid = (pid_t)a.sender_pid; b.sender_euid = (uid_t)a.sender_euid;
+            b.data_size = (binder_size_t)a.data_size;
+            b.offsets_size = (binder_size_t)a.offsets_size;       // байты массива u64 — bc_process делит на 8
+            b.data.ptr.buffer = (binder_uintptr_t)a.data.ptr.buffer;
+            b.data.ptr.offsets = (binder_uintptr_t)a.data.ptr.offsets;
+            uint32_t c7 = cmd == BC8_TRANSACTION ? BC_TRANSACTION : BC_REPLY;
+            memcpy(out + ol, &c7, 4); memcpy(out + ol + 4, &b, sizeof b); ol += 4 + sizeof b;
+        } else if (cmd == BC8_FREE_BUFFER || cmd == BC8_DEAD_BINDER_DONE) {
+            uint64_t v; memcpy(&v, pl, 8);
+            uint32_t c7 = cmd == BC8_FREE_BUFFER ? BC_FREE_BUFFER : BC_DEAD_BINDER_DONE, v4 = (uint32_t)v;
+            memcpy(out + ol, &c7, 4); memcpy(out + ol + 4, &v4, 4); ol += 8;
+        } else if (cmd == BC8_INCREFS_DONE || cmd == BC8_ACQUIRE_DONE || cmd == BC8_ATTEMPT_ACQUIRE) {
+            struct binder_ptr_cookie_v8 a; memcpy(&a, pl, sizeof a);
+            struct binder_ptr_cookie b = { .ptr = (binder_uintptr_t)a.ptr, .cookie = (binder_uintptr_t)a.cookie };
+            uint32_t c7 = cmd == BC8_INCREFS_DONE ? BC_INCREFS_DONE :
+                          cmd == BC8_ACQUIRE_DONE ? BC_ACQUIRE_DONE : BC_ATTEMPT_ACQUIRE;
+            memcpy(out + ol, &c7, 4); memcpy(out + ol + 4, &b, sizeof b); ol += 4 + sizeof b;
+        } else if (cmd == BC8_REQUEST_DEATH || cmd == BC8_CLEAR_DEATH) {
+            struct binder_handle_cookie_v8 a; memcpy(&a, pl, sizeof a);
+            struct binder_handle_cookie b = { .handle = a.handle, .cookie = (binder_uintptr_t)a.cookie };
+            uint32_t c7 = cmd == BC8_REQUEST_DEATH ? BC_REQUEST_DEATH_NOTIFICATION : BC_CLEAR_DEATH_NOTIFICATION;
+            memcpy(out + ol, &c7, 4); memcpy(out + ol + 4, &b, sizeof b); ol += 4 + sizeof b;
+        } else {                      // та же раскладка, что в версии 7
+            memcpy(out + ol, in + off, 4 + psz); ol += 4 + psz;
+        }
+        off += 4 + psz;
+    }
+    m->cv[m->n] = (uint32_t)ol; m->ov[m->n] = (uint32_t)off; m->n++;     // конец потока
+    *outn = ol;
+    return out;
+}
+
+static uint64_t cmap_back(const struct cmap *m, uint64_t c) {
+    uint64_t best = 0;
+    for (size_t i = 0; i < m->n; i++) {
+        if (m->cv[i] == c) return m->ov[i];
+        if (m->cv[i] < c) best = m->ov[i];
+    }
+    return best;
+}
+
+static int binder_write_read_v8(struct thr *t, struct sess *s, struct binder_write_read_v8 *b8) {
+    struct binder_write_read w;
+    memset(&w, 0, sizeof w);
+    w.read_size = (binder_size_t)b8->read_size;
+    // гостевой адрес; в хозяйский его переводит binder_write_read (g2h)
+    w.read_buffer = (binder_uintptr_t)b8->read_buffer;
+    uint8_t *cv = NULL;
+    struct cmap cm = { 0 };
+    if (b8->write_size) {
+        size_t cvn = 0;
+        cv = bc_v8_to_v7((const uint8_t *)g2h_untagged((abi_ulong)b8->write_buffer), (size_t)b8->write_size, &cvn, &cm);
+        if (!cv) { errno = ENOMEM; return -1; }
+        w.write_size = (binder_size_t)cvn;
+        g_wbuf_ov = cv;
+    }
+    int r = binder_write_read(t, s, &w);
+    g_wbuf_ov = NULL;
+    if (b8->write_size) {
+        b8->write_consumed = cmap_back(&cm, w.write_consumed);
+        free(cv); free(cm.cv); free(cm.ov);
+    }
+    b8->read_consumed = w.read_consumed;
+    return r;
+}
+
 // Возвращает 1, если ioctl относится к нашему binder и уже обработан.
 static int binder_ioctl(int fd, unsigned long req, void *arg, int *ret) {
     struct sess *s = sess_by_fd(fd);
     if (!s) return 0;
     struct thr *t = thr_get(s);
     *ret = 0;
+    if (req != BINDER_VERSION) s->engaged = 1;      // гость пошёл дальше версии — принял её
     switch (req) {
-    case BINDER_VERSION:
-        if (arg) ((struct binder_version *)arg)->protocol_version = BINDER_CURRENT_PROTOCOL_VERSION;
+    case BINDER_VERSION: {
+        // ★ Сперва 7; после отказа гостя (см. proto_check_reject) — 8.
+        int v = proto_want();
+        s->ver_asked = 1;
+        s->proto = v;
+        if (arg) ((struct binder_version *)arg)->protocol_version = v;
+        glog("binder: гостю названа версия протокола %d", v);
+        return 1;
+    }
+    case BINDER_WRITE_READ_V8:
+        if (!arg || s->proto != 8) { *ret = -1; errno = EINVAL; return 1; }
+        *ret = binder_write_read_v8(t, s, (struct binder_write_read_v8 *)arg);
         return 1;
     case BINDER_SET_MAX_THREADS:
         if (arg) dsend(t, SB_SET_MAX_THREADS, arg, 4, NULL, 0);
@@ -2861,7 +3408,7 @@ static int binder_ioctl(int fd, unsigned long req, void *arg, int *ret) {
         }
         return 1;
     case BINDER_WRITE_READ:
-        if (!arg) { *ret = -1; errno = EINVAL; return 1; }
+        if (!arg || s->proto == 8) { *ret = -1; errno = EINVAL; return 1; }
         *ret = binder_write_read(t, s, (struct binder_write_read *)arg);
         return 1;
     case BINDER_SET_IDLE_TIMEOUT:
@@ -2880,6 +3427,7 @@ static int binder_ioctl(int fd, unsigned long req, void *arg, int *ret) {
 static int binder_mmap(int fd, size_t len, abi_ulong *out) {
     struct sess *s = sess_by_fd(fd);
     if (!s) return 0;
+    s->engaged = 1;
     if (s->map) { *out = h2g(s->map); return 1; }
     // ★ target_mmap, а не mmap: область обязана лечь в адресное пространство
     // ГОСТЯ и попасть в его учёт страниц, иначе гость её не увидит, а qemu
@@ -3005,6 +3553,7 @@ void guest_binder_close(int fd)
     guest_alarm_close(fd);
     struct sess *s = sess_by_fd(fd);
     if (s) {
+        proto_check_reject(s);      // ★ версию спросили и описатель закрыли, ничего не сделав — отказ
         binder_close_fake(s);
     }
 }

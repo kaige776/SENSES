@@ -79,6 +79,29 @@ static int ours(const char *p)
     return 0;
 }
 
+/*
+ * Added for AEmulator Plus (2026-12-07): the SD card (VM settings > SD card) is a card of its own size. libaemushim in the guest
+ * sets that size and caps the free space at the phone's, so the card's paths (AEMU_SD_PATHS, ':' separated) are answered with the
+ * phone's real numbers here, not the 1.5 GB / 1 GB made-up ones above (which would cap every card at 1 GB free).
+ */
+static bool sd_card_path(const char *p)
+{
+    const char *list = getenv("AEMU_SD_PATHS");
+
+    if (!list || !getenv("AEMU_SD_BYTES")) {
+        return false;
+    }
+    while (*list) {
+        size_t n = strcspn(list, ":");
+
+        if (n > 1 && !strncmp(p, list, n) && (p[n] == 0 || p[n] == '/')) {
+            return true;
+        }
+        list += n + (list[n] ? 1 : 0);
+    }
+    return false;
+}
+
 void guest_fs_fake(const char *path, struct statfs *st)
 {
     /*
@@ -88,7 +111,7 @@ void guest_fs_fake(const char *path, struct statfs *st)
     if (guest_selinux_statfs(path, st)) {
         return;
     }
-    if (!st || !ours(path)) {
+    if (!st || !ours(path) || sd_card_path(path)) {
         return;
     }
     st->f_bsize = FS_BSIZE;

@@ -182,6 +182,83 @@ _Static_assert(sizeof(struct flat_binder_object) == 16, "flat_binder_object");
 _Static_assert(sizeof(struct binder_ptr_cookie) == 8, "binder_ptr_cookie");
 _Static_assert(sizeof(struct binder_handle_cookie) == 8, "binder_handle_cookie");
 
+// ------------------------------------------------ протокол 8 (64-битный UAPI)
+//
+// ★ Версия 8 — тот же драйвер, но binder_size_t / binder_uintptr_t по 64 бита даже для 32-битного гостя
+// (ядра >= 4.x, Android 7+). Внутри демона всё остаётся в раскладке версии 7 (выше); эти структуры нужны
+// только на границе с гостем, который назвал/принял версию 8 (см. guest_binder.c, «согласование версии»).
+// Коды команд содержат sizeof нагрузки, поэтому у всех команд, чья нагрузка выросла, коды другие.
+
+struct binder_write_read_v8 {
+    uint64_t write_size;
+    uint64_t write_consumed;
+    uint64_t write_buffer;
+    uint64_t read_size;
+    uint64_t read_consumed;
+    uint64_t read_buffer;
+};
+
+struct binder_transaction_data_v8 {
+    union { uint32_t handle; uint64_t ptr; } target;
+    uint64_t cookie;
+    uint32_t code;
+    uint32_t flags;
+    int32_t sender_pid;
+    uint32_t sender_euid;
+    uint64_t data_size;
+    uint64_t offsets_size;
+    union {
+        struct { uint64_t buffer; uint64_t offsets; } ptr;
+        uint8_t buf[8];
+    } data;
+};
+
+struct binder_ptr_cookie_v8 { uint64_t ptr; uint64_t cookie; };
+
+struct binder_handle_cookie_v8 {
+    uint32_t handle;
+    uint64_t cookie;
+} __attribute__((packed));
+
+struct flat_binder_object_v8 {
+    uint32_t type;
+    uint32_t flags;
+    union { uint64_t binder; uint32_t handle; };
+    uint64_t cookie;
+};
+
+#define BINDER_WRITE_READ_V8 _IOWR('b', 1, struct binder_write_read_v8)
+
+enum binder_driver_command_protocol_v8 {
+    BC8_TRANSACTION = _IOW('c', 0, struct binder_transaction_data_v8),
+    BC8_REPLY = _IOW('c', 1, struct binder_transaction_data_v8),
+    BC8_FREE_BUFFER = _IOW('c', 3, uint64_t),
+    BC8_INCREFS_DONE = _IOW('c', 8, struct binder_ptr_cookie_v8),
+    BC8_ACQUIRE_DONE = _IOW('c', 9, struct binder_ptr_cookie_v8),
+    BC8_ATTEMPT_ACQUIRE = _IOW('c', 10, struct binder_ptr_cookie_v8),
+    BC8_REQUEST_DEATH = _IOW('c', 14, struct binder_handle_cookie_v8),
+    BC8_CLEAR_DEATH = _IOW('c', 15, struct binder_handle_cookie_v8),
+    BC8_DEAD_BINDER_DONE = _IOW('c', 16, uint64_t),
+};
+
+enum binder_driver_return_protocol_v8 {
+    BR8_TRANSACTION = _IOR('r', 2, struct binder_transaction_data_v8),
+    BR8_REPLY = _IOR('r', 3, struct binder_transaction_data_v8),
+    BR8_INCREFS = _IOR('r', 7, struct binder_ptr_cookie_v8),
+    BR8_ACQUIRE = _IOR('r', 8, struct binder_ptr_cookie_v8),
+    BR8_RELEASE = _IOR('r', 9, struct binder_ptr_cookie_v8),
+    BR8_DECREFS = _IOR('r', 10, struct binder_ptr_cookie_v8),
+    BR8_ATTEMPT_ACQUIRE = _IOR('r', 11, struct binder_ptr_cookie_v8),
+    BR8_DEAD_BINDER = _IOR('r', 15, uint64_t),
+    BR8_CLEAR_DEATH_NOTIFICATION_DONE = _IOR('r', 16, uint64_t),
+};
+
+_Static_assert(sizeof(struct binder_write_read_v8) == 48, "binder_write_read_v8");
+_Static_assert(sizeof(struct binder_transaction_data_v8) == 64, "binder_transaction_data_v8");
+_Static_assert(sizeof(struct flat_binder_object_v8) == 24, "flat_binder_object_v8");
+_Static_assert(sizeof(struct binder_ptr_cookie_v8) == 16, "binder_ptr_cookie_v8");
+_Static_assert(sizeof(struct binder_handle_cookie_v8) == 12, "binder_handle_cookie_v8");
+
 // --------------------------------------------- наш протокол «шим ↔ binderd»
 //
 // Одно соединение на ПОТОК гостя: иначе несколько потоков, читающих один
@@ -289,7 +366,11 @@ enum sb_type {
 // «демон -> шим» (там оно всё равно не использовалось) — номер по порядку.
 // Шим сверяет и то и другое и при расхождении громко ругается, вместо того
 // чтобы зависнуть.
-#define SB_F_MAGIC      0x53420000u   // «SB»
+// ⚠️ Метка ОБЯЗАНА совпадать с той, что вкомпилирована в прошитые демоны (libbinderd_kk.so / libbinderd_gb.so,
+// исходников которых в дереве нет) и в libqemu_kk/gb: 0x4d39 («M9»). Переименование в «SB» разводило шим и демон —
+// демон отвечал «★ РАССИНХРОН … флаги=0x53420000 — рвём связь» на первый же HELLO, servicemanager не мог стать
+// менеджером контекста. Менять метку можно только вместе с пересборкой демонов.
+#define SB_F_MAGIC      0x4d390000u   // «M9»
 #define SB_F_MAGIC_MASK 0xffff0000u
 
 struct sb_hdr {

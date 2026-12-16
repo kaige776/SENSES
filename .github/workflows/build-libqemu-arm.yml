@@ -1,0 +1,53 @@
+name: build-libqemu-arm
+
+on:
+  push:
+    branches: [gb-v055]
+    paths:
+      - 'qemu/**'
+      - '.github/workflows/build-libqemu-arm.yml'
+  workflow_dispatch:
+    inputs:
+      lto:
+        description: 'enable LTO (1/0)'
+        default: '1'
+
+concurrency:
+  group: build-libqemu-arm-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    # native aarch64 runner (free for public repos); no need to emulate arm64.
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: environment
+        run: |
+          uname -m
+          docker --version
+
+      - name: build static qemu-arm in arm64 alpine
+        env:
+          LTO: ${{ github.event.inputs.lto || '1' }}
+        run: |
+          docker run --rm \
+            -v "$PWD":/w -w /w \
+            -e VER=8.2.4 \
+            -e LTO="$LTO" \
+            alpine:3.20 sh /w/qemu/ci/build-alpine.sh
+
+      - name: sha256 / size
+        if: always()
+        run: |
+          ls -l out || true
+          sha256sum out/* || true
+
+      - uses: actions/upload-artifact@v4
+        if: success()
+        with:
+          name: libqemu_arm-v055d
+          path: out/
+          if-no-files-found: error

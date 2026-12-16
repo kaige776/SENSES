@@ -1,0 +1,2522 @@
+--- a/linux-user/main.c
++++ b/linux-user/main.c
+@@ -29,6 +29,7 @@
+ 
+ #include "qapi/error.h"
+ #include "qemu.h"
++#include "gb-dbgchan.h"
+ #include "user-internals.h"
+ #include "qemu/path.h"
+ #include "qemu/queue.h"
+@@ -1011,6 +1012,7 @@
+     qemu_semihosting_guestfd_init();
+ #endif
+ 
++    gb_dbg_init();
+     cpu_loop(env);
+     /* never exits */
+     return 0;
+--- a/linux-user/syscall.c
++++ b/linux-user/syscall.c
+@@ -53,7 +53,8 @@
+ #include <utime.h>
+ #include <sys/sysinfo.h>
+ #include <sys/signalfd.h>
+-//#include <sys/user.h>
++#include <sys/user.h>
++#include <sys/ptrace.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
+ #include <netinet/tcp.h>
+@@ -130,6 +131,8 @@
+ #include "uname.h"
+ 
+ #include "qemu.h"
++#include "gb-dbgchan.h"
++
+ #include "user-internals.h"
+ #include "strace.h"
+ #include "signal-common.h"
+@@ -711,6 +714,62 @@
+ safe_syscall2(int, nanosleep, const struct timespec *, req,
+               struct timespec *, rem)
+ #endif
++
++/*
++ * 通道开启时把长时间 nanosleep 切成短分片，使 tracer 能在阻塞期间
++ * 于 TB 边界命中断点/attach，而不是等整个 sleep 结束。
++ */
++#define GB_SLEEP_SLICE_MS 20
++
++static int gb_slice_nanosleep(CPUArchState *env, const struct timespec *req,
++                              struct timespec *rem)
++{
++    struct timespec deadline, now, slice;
++    long long left_us;
++
++    if (!gb_dbg_chan_tracee_active()) {
++        return safe_nanosleep(req, rem);
++    }
++    clock_gettime(CLOCK_MONOTONIC, &deadline);
++    deadline.tv_sec += req->tv_sec;
++    deadline.tv_nsec += req->tv_nsec;
++    if (deadline.tv_nsec >= 1000000000LL) {
++        deadline.tv_sec += 1;
++        deadline.tv_nsec -= 1000000000LL;
++    }
++
++    for (;;) {
++        gb_dbg_poll(env);
++        clock_gettime(CLOCK_MONOTONIC, &now);
++        left_us = (long long)(deadline.tv_sec - now.tv_sec) * 1000000LL +
++                  (long long)(deadline.tv_nsec - now.tv_nsec) / 1000LL;
++        if (left_us <= 0) {
++            return 0;
++        }
++        if (left_us > GB_SLEEP_SLICE_MS * 1000LL) {
++            left_us = GB_SLEEP_SLICE_MS * 1000LL;
++        }
++        slice.tv_sec = left_us / 1000000LL;
++        slice.tv_nsec = (left_us % 1000000LL) * 1000LL;
++        if (safe_nanosleep(&slice, NULL) == -1) {
++            if (errno == EINTR) {
++                if (rem) {
++                    clock_gettime(CLOCK_MONOTONIC, &now);
++                    left_us = (long long)(deadline.tv_sec - now.tv_sec) * 1000000LL +
++                              (long long)(deadline.tv_nsec - now.tv_nsec) / 1000LL;
++                    if (left_us < 0) {
++                        left_us = 0;
++                    }
++                    rem->tv_sec = left_us / 1000000LL;
++                    rem->tv_nsec = (left_us % 1000000LL) * 1000LL;
++                }
++                return -1;
++            }
++            return -1;
++        }
++    }
++}
++
+ #if defined(TARGET_NR_clock_nanosleep) || \
+     defined(TARGET_NR_clock_nanosleep_time64)
+ safe_syscall4(int, clock_nanosleep, const clockid_t, clock, int, flags,
+@@ -8974,6 +9033,591 @@
+  * of syscall results, can be performed.
+  * All errnos that do_syscall() returns must be -TARGET_<errcode>.
+  */
++/*
++ * GingerBox: linux-user ptrace support (stage A: TARGET_X86_64 only).
++ *
++ * Host and target are both x86_64, so PTRACE_* request numbers and the
++ * layout of struct user_regs_struct are shared with the guest.
++ *
++ * Address translation note: guest addresses used by PEEK, POKE and FPREGS
++ * requests are interpreted with the *local* guest_base. Both the tracer and
++ * the tracee are expected to be launched with the same fixed guest_base,
++ * otherwise tracee addresses must be remapped via a per-pid guest_base table.
++ *
++ * PTRACE_TRACEME is deliberately not forwarded to the host: the host parent
++ * of a qemu-user process is the application process, not a guest tracer.
++ */
++#if defined(TARGET_NR_ptrace)
++#define GB_PTRACE(req, p, a, d) \
++    ptrace((int)(req), (pid_t)(p), (void *)(a), (void *)(d))
++
++/*
++ * target 侧 PTRACE_* 请求号不一定等于宿主请求号（x86 上 POKETEXT=4/POKEDATA=5，
++ * 通用 ARM EABI 为 5/6）。通道分派必须按 target ABI 比较。
++ */
++#if defined(TARGET_X86_64)
++#define GB_T_TRACEME     PTRACE_TRACEME
++#define GB_T_PEEKTEXT    PTRACE_PEEKTEXT
++#define GB_T_PEEKDATA    PTRACE_PEEKDATA
++#define GB_T_PEEKUSR     PTRACE_PEEKUSER
++#define GB_T_POKEUSR     PTRACE_POKEUSER
++#define GB_T_POKETEXT    PTRACE_POKETEXT
++#define GB_T_POKEDATA    PTRACE_POKEDATA
++#define GB_T_CONT        PTRACE_CONT
++#define GB_T_KILL        PTRACE_KILL
++#define GB_T_SINGLESTEP  PTRACE_SINGLESTEP
++#define GB_T_GETREGS     PTRACE_GETREGS
++#define GB_T_SETREGS     PTRACE_SETREGS
++#define GB_T_ATTACH      PTRACE_ATTACH
++#define GB_T_DETACH      PTRACE_DETACH
++#define GB_T_SYSCALL     PTRACE_SYSCALL
++#define GB_T_SETOPTIONS  PTRACE_SETOPTIONS
++#define GB_T_GETEVENTMSG PTRACE_GETEVENTMSG
++#define GB_T_GETSIGINFO  PTRACE_GETSIGINFO
++#define GB_T_SETSIGINFO  PTRACE_SETSIGINFO
++#define GB_T_GETREGSET   PTRACE_GETREGSET
++#define GB_T_SETREGSET   PTRACE_SETREGSET
++#define GB_T_SEIZE       PTRACE_SEIZE
++#define GB_T_INTERRUPT   PTRACE_INTERRUPT
++#define GB_T_LISTEN      PTRACE_LISTEN
++#define GB_T_GETSIGMASK  PTRACE_GETSIGMASK
++#define GB_T_SETSIGMASK  PTRACE_SETSIGMASK
++#else
++/* ARM / AArch64 等通用 ABI */
++#define GB_T_TRACEME     0
++#define GB_T_PEEKTEXT    1
++#define GB_T_PEEKDATA    2
++#define GB_T_PEEKUSR     3
++#define GB_T_POKEUSR     4
++#define GB_T_POKETEXT    5
++#define GB_T_POKEDATA    6
++#define GB_T_CONT        7
++#define GB_T_KILL        8
++#define GB_T_SINGLESTEP  9
++#define GB_T_GETREGS     12
++#define GB_T_SETREGS     13
++#define GB_T_ATTACH      16
++#define GB_T_DETACH      17
++#define GB_T_SYSCALL     24
++#define GB_T_SETOPTIONS  0x4200
++#define GB_T_GETEVENTMSG 0x4201
++#define GB_T_GETSIGINFO  0x4202
++#define GB_T_SETSIGINFO  0x4203
++#define GB_T_GETREGSET   0x4204
++#define GB_T_SETREGSET   0x4205
++#define GB_T_SEIZE       0x4206
++#define GB_T_INTERRUPT   0x4207
++#define GB_T_LISTEN      0x4208
++#define GB_T_GETSIGMASK  0x420a
++#define GB_T_SETSIGMASK  0x420b
++#endif
++
++/* regset 标识（NT_*），取值与 guest 侧 elf.h 一致 */
++#define GB_NT_PRSTATUS 1
++#define GB_NT_PRFPREG  2
++#define GB_NT_ARM_VFP  0x400
++
++/*
++ * GingerBox guest state channel 分派（协议 v2，覆盖 ptrace 完整请求集合）。
++ * 返回值：1 表示已由通道处理（结果写入 *out）；0 表示不是通道目标，回退宿主 ptrace。
++ * 这样同一份代码既支持 gb 通道内的 guest 调试，也保留对宿主真实进程的调试能力。
++ */
++static int gb_ptrace_chan_dispatch(int request, int pid, abi_ulong addr,
++                                   abi_ulong data, abi_long *out)
++{
++    static uint8_t regs[GB_DBG_REGS_MAX];
++    size_t rsz = gb_dbg_regs_size();
++
++    switch (request) {
++    case GB_T_TRACEME:
++        gb_dbg_set_traceme();
++        *out = 0;
++        return 1;
++
++    case GB_T_ATTACH:
++    case GB_T_SEIZE:
++        if (gb_dbg_chan_open(pid) != 0) {
++            return 0;
++        }
++        if (gb_dbg_chan_attach() != 0) {
++            gb_dbg_chan_close();
++            *out = -TARGET_ESRCH;
++            return 1;
++        }
++        *out = 0;
++        return 1;
++
++    case GB_T_DETACH:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        *out = gb_dbg_chan_cont(1) ? -TARGET_ESRCH : 0;
++        return 1;
++
++    case GB_T_CONT:
++    case GB_T_SYSCALL:
++    case GB_T_SINGLESTEP:
++    case GB_T_LISTEN:
++        {
++            int mode = GB_DBG_RESUME_CONT;
++
++            if (!gb_dbg_chan_is_open()) {
++                return 0;
++            }
++            if (request == GB_T_SYSCALL) {
++                mode = GB_DBG_RESUME_SYSCALL;
++            } else if (request == GB_T_SINGLESTEP) {
++                mode = GB_DBG_RESUME_SINGLESTEP;
++            }
++            if (gb_dbg_chan_resume(mode, (int)target_to_host_signal(data))) {
++                *out = -TARGET_ESRCH;
++            } else {
++                *out = 0;
++            }
++            return 1;
++        }
++
++    case GB_T_KILL:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        *out = gb_dbg_chan_kill() ? -TARGET_ESRCH : 0;
++        return 1;
++
++    case GB_T_INTERRUPT:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        *out = gb_dbg_chan_interrupt() ? -TARGET_ESRCH : 0;
++        return 1;
++
++    case GB_T_GETREGS:
++        if (!gb_dbg_chan_is_open() || rsz == 0) {
++            return 0;
++        }
++        gb_dbg_chan_getregs(regs, rsz);
++        if (copy_to_user(data, regs, rsz)) {
++            *out = -TARGET_EFAULT;
++            return 1;
++        }
++        *out = 0;
++        return 1;
++
++    case GB_T_SETREGS:
++        if (!gb_dbg_chan_is_open() || rsz == 0) {
++            return 0;
++        }
++        if (copy_from_user(regs, data, rsz)) {
++            *out = -TARGET_EFAULT;
++            return 1;
++        }
++        gb_dbg_chan_setregs(regs, rsz);
++        *out = 0;
++        return 1;
++
++    case GB_T_GETREGSET:
++    case GB_T_SETREGSET:
++        {
++            struct {
++                abi_ulong base;
++                abi_ulong len;
++            } tiov;
++            uint32_t len32;
++            void *p;
++            int rc;
++
++            if (!gb_dbg_chan_is_open() || rsz == 0) {
++                return 0;
++            }
++            if (copy_from_user(&tiov, data, sizeof(tiov))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            len32 = (uint32_t)tiov.len;
++            p = lock_user(request == GB_T_GETREGSET ? VERIFY_WRITE : VERIFY_READ,
++                          tiov.base, tiov.len, 1);
++            if (!p) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            if (request == GB_T_GETREGSET) {
++                rc = gb_dbg_chan_getregset((uint32_t)addr, p, &len32);
++            } else {
++                rc = gb_dbg_chan_setregset((uint32_t)addr, p, len32);
++            }
++            unlock_user(p, tiov.base,
++                        request == GB_T_GETREGSET ? tiov.len : 0);
++            if (rc == -2) {
++                *out = -TARGET_ENODEV;
++                return 1;
++            }
++            if (rc != 0) {
++                *out = -TARGET_EINVAL;
++                return 1;
++            }
++            if (request == GB_T_GETREGSET) {
++                tiov.len = len32;
++                if (copy_to_user(data, &tiov, sizeof(tiov))) {
++                    *out = -TARGET_EFAULT;
++                    return 1;
++                }
++            }
++            *out = 0;
++            return 1;
++        }
++
++    case GB_T_PEEKUSR:
++    case GB_T_POKEUSR:
++        {
++            abi_ulong word = 0;
++            size_t off = (size_t)addr;
++
++            if (!gb_dbg_chan_is_open() || rsz == 0 || off + sizeof(word) > rsz) {
++                *out = -TARGET_EIO;
++                return 1;
++            }
++            gb_dbg_chan_getregs(regs, rsz);
++            if (request == GB_T_POKEUSR) {
++                word = (abi_ulong)data;
++                memcpy(regs + off, &word, sizeof(word));
++                gb_dbg_chan_setregs(regs, rsz);
++                *out = 0;
++                return 1;
++            }
++            memcpy(&word, regs + off, sizeof(word));
++            if (data && copy_to_user(data, &word, sizeof(word)) == 0) {
++                *out = 0;
++                return 1;
++            }
++            *out = (abi_long)(target_long)word;
++            return 1;
++        }
++
++    case GB_T_PEEKTEXT:
++    case GB_T_PEEKDATA:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        {
++            abi_ulong word = 0;
++            if (gb_dbg_chan_peek((unsigned long)addr, &word, sizeof(word))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            /*
++             * 两种调用约定都要支持：glibc/bionic 的 ptrace() 包装会把 &data
++             * 作为第 4 个参数传入（结果从返回值取），裸 syscall 则只认返回值。
++             */
++            if (data && copy_to_user(data, &word, sizeof(word)) == 0) {
++                *out = 0;
++                return 1;
++            }
++            *out = (abi_long)(target_long)word;
++            return 1;
++        }
++
++    case GB_T_POKETEXT:
++    case GB_T_POKEDATA:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        {
++            abi_ulong word = (abi_ulong)data;
++            if (gb_dbg_chan_poke((unsigned long)addr, &word, sizeof(word))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++        }
++        *out = 0;
++        return 1;
++
++    case GB_T_GETSIGINFO:
++        {
++            siginfo_t hsi;
++            target_siginfo_t tsi;
++
++            if (!gb_dbg_chan_is_open()) {
++                return 0;
++            }
++            if (gb_dbg_chan_get_siginfo(&hsi, sizeof(hsi))) {
++                *out = -TARGET_EINVAL;
++                return 1;
++            }
++            host_to_target_siginfo(&tsi, &hsi);
++            if (copy_to_user(data, &tsi, sizeof(tsi))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            *out = 0;
++            return 1;
++        }
++
++    case GB_T_SETSIGINFO:
++        {
++            target_siginfo_t tsi;
++            siginfo_t hsi;
++
++            if (!gb_dbg_chan_is_open()) {
++                return 0;
++            }
++            if (copy_from_user(&tsi, data, sizeof(tsi))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            target_to_host_siginfo(&hsi, &tsi);
++            *out = gb_dbg_chan_put_siginfo(&hsi, sizeof(hsi)) ?
++                   -TARGET_ESRCH : 0;
++            return 1;
++        }
++
++    case GB_T_SETOPTIONS:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        *out = gb_dbg_chan_set_options((uint32_t)data) ? -TARGET_ESRCH : 0;
++        return 1;
++
++    case GB_T_GETEVENTMSG:
++        {
++            uint32_t msg = 0;
++
++            if (!gb_dbg_chan_is_open()) {
++                return 0;
++            }
++            if (gb_dbg_chan_event_msg(&msg)) {
++                *out = -TARGET_ESRCH;
++                return 1;
++            }
++            if (put_user_u32(msg, data)) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            *out = 0;
++            return 1;
++        }
++
++    case GB_T_GETSIGMASK:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        if (addr == sizeof(uint64_t)) {
++            uint64_t mask = 0;
++            if (copy_to_user(data, &mask, sizeof(mask))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            *out = 0;
++        } else {
++            *out = -TARGET_EINVAL;
++        }
++        return 1;
++
++    case GB_T_SETSIGMASK:
++        if (!gb_dbg_chan_is_open()) {
++            return 0;
++        }
++        if (addr == sizeof(uint64_t)) {
++            uint64_t mask = 0;
++            if (copy_from_user(&mask, data, sizeof(mask))) {
++                *out = -TARGET_EFAULT;
++                return 1;
++            }
++            *out = gb_dbg_chan_setsigmask(mask) ? -TARGET_EINVAL : 0;
++        } else {
++            *out = -TARGET_EINVAL;
++        }
++        return 1;
++
++    default:
++        return 0;
++    }
++}
++
++static abi_long gb_do_ptrace(abi_long request, abi_long pid, abi_long addr,
++                             abi_long data)
++{
++    abi_long ret;
++
++    {
++        abi_long chan_ret = 0;
++        if (gb_ptrace_chan_dispatch((int)request, (int)pid, (abi_ulong)addr,
++                                    (abi_ulong)data, &chan_ret)) {
++            return chan_ret;
++        }
++    }
++
++#if !defined(TARGET_X86_64)
++    /*
++     * 非 x86_64 target：宿主 fallback 的请求号与 struct user_regs_struct 布局
++     * 都与 guest 不一致，直接透传会产生错误语义，这里明确报未实现。
++     */
++    (void)ret;
++    (void)addr;
++    (void)data;
++    qemu_log_mask(LOG_UNIMP,
++                  "gb-ptrace: request %ld unimplemented for non-channel target\n",
++                  (long)request);
++    return -TARGET_ENOSYS;
++#endif
++
++
++    switch (request) {
++    case PTRACE_PEEKTEXT:
++    case PTRACE_PEEKDATA: {
++        abi_ulong word;
++        long host_word;
++
++        errno = 0;
++        host_word = GB_PTRACE(request, pid, g2h_untagged(addr), NULL);
++        if (host_word == -1 && errno != 0) {
++            return -host_to_target_errno(errno);
++        }
++        word = (abi_ulong)host_word;
++        return copy_to_user(data, &word, sizeof(word)) ? -TARGET_EFAULT : 0;
++    }
++    case PTRACE_POKETEXT:
++    case PTRACE_POKEDATA:
++        /*
++         * The 4th ptrace argument is the value to write, not a pointer to
++         * it, so it is forwarded as-is (no guest memory access here).
++         */
++        return get_errno(GB_PTRACE(request, pid, g2h_untagged(addr),
++                                   (uintptr_t)data));
++    case PTRACE_GETREGS: {
++        struct user_regs_struct regs;
++
++        ret = get_errno(GB_PTRACE(PTRACE_GETREGS, pid, NULL, &regs));
++        if (is_error(ret)) {
++            return ret;
++        }
++        return copy_to_user(data, &regs, sizeof(regs)) ? -TARGET_EFAULT : 0;
++    }
++    case PTRACE_SETREGS: {
++        struct user_regs_struct regs;
++
++        if (copy_from_user(&regs, data, sizeof(regs))) {
++            return -TARGET_EFAULT;
++        }
++        return get_errno(GB_PTRACE(PTRACE_SETREGS, pid, NULL, &regs));
++    }
++    case PTRACE_GETREGSET:
++    case PTRACE_SETREGSET: {
++        struct {
++            abi_ulong base;
++            abi_ulong len;
++        } tiov;
++        struct iovec hiov;
++
++        if (copy_from_user(&tiov, data, sizeof(tiov))) {
++            return -TARGET_EFAULT;
++        }
++        hiov.iov_base = g2h_untagged(tiov.base);
++        hiov.iov_len = tiov.len;
++        ret = get_errno(GB_PTRACE(request, pid, (uintptr_t)addr, &hiov));
++        if (is_error(ret)) {
++            return ret;
++        }
++        if (request == PTRACE_GETREGSET) {
++            tiov.len = hiov.iov_len;
++            if (copy_to_user(data, &tiov, sizeof(tiov))) {
++                return -TARGET_EFAULT;
++            }
++        }
++        return 0;
++    }
++    case PTRACE_GETSIGINFO:
++    case PTRACE_SETSIGINFO:
++        return get_errno(GB_PTRACE(request, pid, NULL, g2h_untagged(data)));
++    case PTRACE_CONT:
++    case PTRACE_SINGLESTEP:
++        return get_errno(GB_PTRACE(request, pid, NULL,
++                                   (intptr_t)target_to_host_signal(data)));
++    case PTRACE_DETACH:
++        return get_errno(GB_PTRACE(request, pid, NULL,
++                                   (intptr_t)target_to_host_signal(data)));
++    case PTRACE_ATTACH:
++    case PTRACE_SEIZE:
++    case PTRACE_KILL:
++    case PTRACE_INTERRUPT:
++    case PTRACE_LISTEN:
++    case PTRACE_SYSCALL:
++        return get_errno(GB_PTRACE(request, pid, NULL, NULL));
++    case PTRACE_TRACEME:
++        qemu_log_mask(LOG_UNIMP,
++                      "gb-ptrace: PTRACE_TRACEME not supported in guest\n");
++        return -TARGET_ENOSYS;
++    default:
++        /* PTRACE_SETOPTIONS, PTRACE_GETFPREGS, PTRACE_PEEKUSER, ... */
++        return get_errno(GB_PTRACE(request, pid, g2h_untagged(addr),
++                                   (uintptr_t)data));
++    }
++}
++#endif
++
++/*
++ * GingerBox: process_vm_readv/process_vm_writev for linux-user (stage A).
++ *
++ * The local iovec describes the caller's own guest memory (translated with the
++ * local guest_base). The remote iovec describes the tracee's memory; with the
++ * fixed common guest_base assumption it is translated the same way.
++ */
++#if defined(TARGET_NR_process_vm_readv)
++static abi_long gb_do_process_vm(int is_write, abi_long pid,
++                                 abi_long local_iov, abi_long liovcnt,
++                                 abi_long remote_iov, abi_long riovcnt,
++                                 abi_long flags)
++{
++    struct {
++        abi_ulong base;
++        abi_ulong len;
++    } tiov;
++    struct iovec *liov = NULL, *riov = NULL;
++    abi_long ret = 0;
++    int i;
++
++    if (liovcnt <= 0 || riovcnt <= 0 || liovcnt > 1024 || riovcnt > 1024) {
++        return -TARGET_EINVAL;
++    }
++
++    liov = g_new0(struct iovec, liovcnt);
++    riov = g_new0(struct iovec, riovcnt);
++
++    for (i = 0; i < liovcnt; i++) {
++        abi_ulong p = local_iov + i * sizeof(tiov);
++
++        if (copy_from_user(&tiov, p, sizeof(tiov))) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++        liov[i].iov_base = g2h_untagged(tiov.base);
++        liov[i].iov_len = tiov.len;
++    }
++    for (i = 0; i < riovcnt; i++) {
++        abi_ulong p = remote_iov + i * sizeof(tiov);
++
++        if (copy_from_user(&tiov, p, sizeof(tiov))) {
++            ret = -TARGET_EFAULT;
++            goto out;
++        }
++        riov[i].iov_base = g2h_untagged(tiov.base);
++        riov[i].iov_len = tiov.len;
++    }
++
++    if (is_write) {
++        ret = get_errno(process_vm_writev((pid_t)pid, liov, liovcnt,
++                                          riov, riovcnt, flags));
++    } else {
++        ret = get_errno(process_vm_readv((pid_t)pid, liov, liovcnt,
++                                         riov, riovcnt, flags));
++    }
++
++out:
++    g_free(liov);
++    g_free(riov);
++    return ret;
++}
++#endif
++
+ static abi_long do_syscall1(CPUArchState *cpu_env, int num, abi_long arg1,
+                             abi_long arg2, abi_long arg3, abi_long arg4,
+                             abi_long arg5, abi_long arg6, abi_long arg7,
+@@ -8995,6 +9639,8 @@
+ 
+     switch(num) {
+     case TARGET_NR_exit:
++        /* GingerBox: 客体内 exit 也要把退出码上报给 ptrace 通道的 tracer */
++        gb_dbg_set_exit_status((int)arg1);
+         /* In old applications this may be used to implement _exit(2).
+            However in threaded applications it is used for thread termination,
+            and _exit_group is used for application termination.
+@@ -10800,10 +11446,44 @@
+         return do_syscall(cpu_env, arg1 & 0xffff, arg2, arg3, arg4, arg5,
+                           arg6, arg7, arg8, 0);
+ #endif
++#if defined(TARGET_NR_ptrace)
++    case TARGET_NR_ptrace:
++        return gb_do_ptrace(arg1, arg2, arg3, arg4);
++#endif
++#if defined(TARGET_NR_process_vm_readv)
++    case TARGET_NR_process_vm_readv:
++        return gb_do_process_vm(0, arg1, arg2, arg3, arg4, arg5, arg6);
++    case TARGET_NR_process_vm_writev:
++        return gb_do_process_vm(1, arg1, arg2, arg3, arg4, arg5, arg6);
++#endif
+ #if defined(TARGET_NR_wait4)
+     case TARGET_NR_wait4:
+         {
+             int status;
++            if (gb_dbg_chan_is_open() && gb_dbg_chan_pid() == (int)arg1) {
++                if (gb_dbg_chan_wait(&status) == 0) {
++                    if (arg2 && put_user_s32(host_to_target_waitstatus(status), arg2)) {
++                        return -TARGET_EFAULT;
++                    }
++                    return (abi_long)gb_dbg_chan_pid();
++                }
++            }
++            /*
++             * GingerBox: PTRACE_TRACEME。子进程已在快照里登记 traceme 与
++             * ppid，父进程 wait(any) 时据此认领并合成一次 SIGTRAP 停止。
++             */
++            if ((int)arg1 <= 0) {
++                int tstatus;
++                int tpid = gb_dbg_chan_traceme_wait((int)arg1, &tstatus);
++
++                if (tpid > 0) {
++                    if (arg2 && put_user_s32(host_to_target_waitstatus(tstatus),
++                                             arg2)) {
++                        return -TARGET_EFAULT;
++                    }
++                    return tpid;
++                }
++            }
+             abi_long status_ptr = arg2;
+             struct rusage rusage, *rusage_ptr;
+             abi_ulong target_rusage = arg4;
+@@ -10942,6 +11622,8 @@
+ #ifdef __NR_exit_group
+         /* new thread calls */
+     case TARGET_NR_exit_group:
++        gb_dbg_set_exit_status((int)arg1);
++        gb_dbg_cleanup();
+         preexit_cleanup(cpu_env, arg1);
+         return get_errno(exit_group(arg1));
+ #endif
+@@ -11389,7 +12071,7 @@
+         {
+             struct timespec req, rem;
+             target_to_host_timespec(&req, arg1);
+-            ret = get_errno(safe_nanosleep(&req, &rem));
++            ret = get_errno(gb_slice_nanosleep(cpu_env, &req, &rem));
+             if (is_error(ret) && arg2) {
+                 host_to_target_timespec(arg2, &rem);
+             }
+@@ -13669,6 +14351,12 @@
+     }
+ #endif
+ 
++    /*
++     * GingerBox: PTRACE_SYSCALL 的 syscall-entry 停靠。tracer 可在此时改系统
++     * 调用号（返回新号）或读参数。
++     */
++    num = gb_dbg_syscall_entry(cpu_env, num);
++
+     record_syscall_start(cpu, num, arg1,
+                          arg2, arg3, arg4, arg5, arg6, arg7, arg8);
+ 
+@@ -13684,6 +14372,9 @@
+                           arg3, arg4, arg5, arg6);
+     }
+ 
++    /* GingerBox: syscall-exit 停靠，tracer 可在此改写返回值 */
++    gb_dbg_syscall_exit(cpu_env, num, &ret);
++
+     record_syscall_return(cpu, num, ret);
+     return ret;
+ }
+--- a/linux-user/meson.build
++++ b/linux-user/meson.build
+@@ -13,6 +13,7 @@
+   'fd-trans.c',
+   'linuxload.c',
+   'main.c',
++  'gb-dbgchan.c',
+   'mmap.c',
+   'signal.c',
+   'strace.c',
+--- a/accel/tcg/cpu-exec.c
++++ b/accel/tcg/cpu-exec.c
+@@ -959,6 +959,11 @@
+ #endif
+ }
+ 
++#ifdef CONFIG_USER_ONLY
++/* GingerBox: linux-user guest debug channel hook (weak: bsd-user 下为空) */
++void gb_dbg_poll(void *env) __attribute__((weak));
++#endif
++
+ /* main execution loop */
+ 
+ static int __attribute__((noinline))
+@@ -977,6 +982,11 @@
+             uint64_t cs_base;
+             uint32_t flags, cflags;
+ 
++#ifdef CONFIG_USER_ONLY
++            if (gb_dbg_poll) {
++                gb_dbg_poll(cpu_env(cpu));
++            }
++#endif
+             cpu_get_tb_cpu_state(cpu_env(cpu), &pc, &cs_base, &flags);
+ 
+             /*
+--- /dev/null
++++ b/linux-user/gb-dbgchan.c
+@@ -0,0 +1,1524 @@
++/*
++ * gb-dbgchan: GingerBox guest CPU state channel for linux-user (protocol v2)
++ *
++ * 让 guest 内 tracer 的 ptrace 具备真正的 guest 语义，而不是拿到宿主 qemu 的
++ * 寄存器；v2 在 v1（ATTACH/CONT/DETACH/GETREGS/SETREGS/PEEK/POKE）之上补齐：
++ *   - aarch64 / arm / x86_64 三套目标寄存器与 FP 视图
++ *   - regset（NT_PRSTATUS / NT_FPREGSET / NT_ARM_VFP / NT_ARM_TLS /
++ *     NT_ARM_SYSTEM_CALL）与 PEEKUSR/POKEUSR 所需的 offset 访问
++ *   - 线程级快照：每个 guest 线程一份，按 pid/tid 查找
++ *   - 停在 TB 边界时的宿主信号捕获与延迟递送，GETSIGINFO/SETSIGINFO
++ *   - PTRACE_SYSCALL 的 entry/exit 停靠（含改号与改返回值）
++ *   - PTRACE_SINGLESTEP（借助 cpu->singlestep_enabled 做到指令级）
++ *   - PTRACE_TRACEME 的父子合成、SETOPTIONS/GETEVENTMSG
++ *
++ * 机制：tracee 在 $GB_DBG_DIR（默认 /dev/shm）建立 shm 快照并在每个 TB 边界
++ * poll 请求；tracer 打开同名文件 mmap 后读写快照并下发命令。
++ */
++#include "qemu/osdep.h"
++#include "qemu.h"
++#include "cpu.h"
++#include "exec/exec-all.h"
++#include "gb-dbgchan.h"
++
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <sys/syscall.h>
++#include <sys/wait.h>
++#include <fcntl.h>
++#include <unistd.h>
++#include <errno.h>
++#include <time.h>
++#include <signal.h>
++#include <dirent.h>
++
++/* elf.h NT_* 编号（避免依赖宿主头文件版本） */
++#define GB_NT_PRSTATUS        1
++#define GB_NT_PRFPREG         2
++#define GB_NT_ARM_VFP         0x400
++#define GB_NT_ARM_TLS         0x401
++#define GB_NT_ARM_SYSTEM_CALL 0x404
++
++static pid_t gb_gettid(void)
++{
++    return (pid_t)syscall(SYS_gettid);
++}
++
++/* ==================== 目标寄存器视图 ==================== */
++
++#if defined(TARGET_X86_64)
++#include <sys/user.h>
++#define GB_GREGS_BYTES ((size_t)sizeof(struct user_regs_struct))
++#define GB_VFP_BYTES   ((size_t)0)
++
++static void gb_fill_gregs(CPUArchState *env, void *buf)
++{
++    struct user_regs_struct *u = buf;
++
++    memset(u, 0, sizeof(*u));
++    u->rax = env->regs[R_EAX];
++    u->rbx = env->regs[R_EBX];
++    u->rcx = env->regs[R_ECX];
++    u->rdx = env->regs[R_EDX];
++    u->rsi = env->regs[R_ESI];
++    u->rdi = env->regs[R_EDI];
++    u->rbp = env->regs[R_EBP];
++    u->rsp = env->regs[R_ESP];
++    u->r8  = env->regs[R_R8];
++    u->r9  = env->regs[R_R9];
++    u->r10 = env->regs[R_R10];
++    u->r11 = env->regs[R_R11];
++    u->r12 = env->regs[R_R12];
++    u->r13 = env->regs[R_R13];
++    u->r14 = env->regs[R_R14];
++    u->r15 = env->regs[R_R15];
++    u->rip = env->eip;
++    u->eflags = env->eflags;
++    u->cs = env->segs[R_CS].selector;
++    u->ss = env->segs[R_SS].selector;
++    u->ds = env->segs[R_DS].selector;
++    u->es = env->segs[R_ES].selector;
++    u->fs = env->segs[R_FS].selector;
++    u->gs = env->segs[R_GS].selector;
++    u->fs_base = env->segs[R_FS].base;
++    u->gs_base = env->segs[R_GS].base;
++}
++
++static void gb_load_gregs(CPUArchState *env, const void *buf)
++{
++    const struct user_regs_struct *u = buf;
++
++    env->regs[R_EAX] = u->rax;
++    env->regs[R_EBX] = u->rbx;
++    env->regs[R_ECX] = u->rcx;
++    env->regs[R_EDX] = u->rdx;
++    env->regs[R_ESI] = u->rsi;
++    env->regs[R_EDI] = u->rdi;
++    env->regs[R_EBP] = u->rbp;
++    env->regs[R_ESP] = u->rsp;
++    env->regs[R_R8]  = u->r8;
++    env->regs[R_R9]  = u->r9;
++    env->regs[R_R10] = u->r10;
++    env->regs[R_R11] = u->r11;
++    env->regs[R_R12] = u->r12;
++    env->regs[R_R13] = u->r13;
++    env->regs[R_R14] = u->r14;
++    env->regs[R_R15] = u->r15;
++    env->eip = u->rip;
++    env->eflags = u->eflags;
++    env->segs[R_FS].base = u->fs_base;
++    env->segs[R_GS].base = u->gs_base;
++}
++
++/* x86_64 的 NT_FPREGSET 需要 FXSAVE 区域，本阶段不提供（返回 ENODEV） */
++static void gb_fill_vfp(CPUArchState *env, void *buf) { }
++static void gb_load_vfp(CPUArchState *env, const void *buf) { }
++
++static void gb_collect_syscall_args(CPUArchState *env, uint64_t out[6])
++{
++    out[0] = env->regs[R_EDI];
++    out[1] = env->regs[R_ESI];
++    out[2] = env->regs[R_EDX];
++    out[3] = env->regs[R_R10];
++    out[4] = env->regs[R_R8];
++    out[5] = env->regs[R_R9];
++}
++
++static void gb_store_syscall_ret(CPUArchState *env, int64_t ret)
++{
++    env->regs[R_EAX] = (uint64_t)ret;
++}
++
++#elif defined(TARGET_AARCH64)
++
++/* aarch64: struct user_pt_regs { u64 regs[31]; u64 sp; u64 pc; u64 pstate; } */
++struct gb_a64_ptregs {
++    uint64_t regs[31];
++    uint64_t sp;
++    uint64_t pc;
++    uint64_t pstate;
++};
++#define GB_GREGS_BYTES ((size_t)sizeof(struct gb_a64_ptregs))
++
++/* NT_FPREGSET: 32 * 128bit + fpsr + fpcr */
++struct gb_a64_fpregs {
++    uint8_t  vregs[32][16];
++    uint32_t fpsr;
++    uint32_t fpcr;
++};
++#define GB_VFP_BYTES ((size_t)sizeof(struct gb_a64_fpregs))
++
++static void gb_fill_gregs(CPUArchState *env, void *buf)
++{
++    struct gb_a64_ptregs *a = buf;
++    int i;
++
++    memset(a, 0, sizeof(*a));
++    for (i = 0; i < 31; i++) {
++        a->regs[i] = env->xregs[i];
++    }
++    /* QEMU 侧 AArch64 的当前 SP 保存在 xregs[31] */
++    a->sp = env->xregs[31];
++    a->pc = env->pc;
++    /* QEMU 把 NZCV 拆成独立布尔字段，Linux 的 user_pt_regs.pstate 要把它们
++     * 拼回 CPSR 高位；M[4:0] 保持 EL0t(=0)，与 64 位用户态一致 */
++    a->pstate = (uint64_t)(env->pstate & 0xfu) |
++                (env->NF ? (1ull << 31) : 0) |
++                (env->ZF ? (1ull << 30) : 0) |
++                (env->CF ? (1ull << 29) : 0) |
++                (env->VF ? (1ull << 28) : 0);
++}
++
++static void gb_load_gregs(CPUArchState *env, const void *buf)
++{
++    const struct gb_a64_ptregs *a = buf;
++    int i;
++
++    for (i = 0; i < 31; i++) {
++        env->xregs[i] = a->regs[i];
++    }
++    env->xregs[31] = a->sp;
++    env->pc = a->pc;
++    env->pstate = (uint32_t)(a->pstate & 0xfu);
++    env->NF = (a->pstate >> 31) & 1;
++    env->ZF = (a->pstate >> 30) & 1;
++    env->CF = (a->pstate >> 29) & 1;
++    env->VF = (a->pstate >> 28) & 1;
++    /* 保持 SP_EL0 与 xregs[31] 一致，避免后续指令取到旧栈指针 */
++    env->sp_el[0] = a->sp;
++}
++
++static void gb_fill_vfp(CPUArchState *env, void *buf)
++{
++    struct gb_a64_fpregs *f = buf;
++    int i;
++
++    memset(f, 0, sizeof(*f));
++    for (i = 0; i < 32; i++) {
++        memcpy(f->vregs[i], &env->vfp.zregs[i], 16);
++    }
++    f->fpsr = vfp_get_fpsr(env);
++    f->fpcr = vfp_get_fpcr(env);
++}
++
++static void gb_load_vfp(CPUArchState *env, const void *buf)
++{
++    const struct gb_a64_fpregs *f = buf;
++    int i;
++
++    for (i = 0; i < 32; i++) {
++        memcpy(&env->vfp.zregs[i], f->vregs[i], 16);
++    }
++    vfp_set_fpsr(env, f->fpsr);
++    vfp_set_fpcr(env, f->fpcr);
++}
++
++static void gb_collect_syscall_args(CPUArchState *env, uint64_t out[6])
++{
++    int i;
++
++    for (i = 0; i < 6; i++) {
++        out[i] = env->xregs[i];
++    }
++}
++
++static void gb_store_syscall_ret(CPUArchState *env, int64_t ret)
++{
++    env->xregs[0] = (uint64_t)ret;
++}
++
++#elif defined(TARGET_ARM)
++
++/* ARM 32：struct pt_regs { long uregs[18] }，long 为 4 字节，总长 72 */
++struct gb_arm_ptregs {
++    uint32_t uregs[18];
++};
++#define GB_GREGS_BYTES ((size_t)sizeof(struct gb_arm_ptregs))
++
++/* NT_ARM_VFP: 32 * 64bit + fpscr */
++struct gb_arm_vfp {
++    uint64_t dregs[32];
++    uint32_t fpscr;
++};
++#define GB_VFP_BYTES ((size_t)sizeof(struct gb_arm_vfp))
++
++static void gb_fill_gregs(CPUArchState *env, void *buf)
++{
++    struct gb_arm_ptregs *a = buf;
++    uint32_t cpsr = env->uncached_cpsr;
++    int i;
++
++    memset(a, 0, sizeof(*a));
++    for (i = 0; i < 16; i++) {
++        a->uregs[i] = env->regs[i];
++    }
++    if (env->NF) {
++        cpsr |= 1u << 31;
++    }
++    if (env->ZF) {
++        cpsr |= 1u << 30;
++    }
++    if (env->CF) {
++        cpsr |= 1u << 29;
++    }
++    if (env->VF) {
++        cpsr |= 1u << 28;
++    }
++    if (env->thumb) {
++        cpsr |= 1u << 5;
++    }
++    a->uregs[16] = cpsr;
++    a->uregs[17] = env->regs[0];   /* ORIG_r0 */
++}
++
++static void gb_load_gregs(CPUArchState *env, const void *buf)
++{
++    const struct gb_arm_ptregs *a = buf;
++    uint32_t cpsr = a->uregs[16];
++    int i;
++
++    for (i = 0; i < 16; i++) {
++        env->regs[i] = a->uregs[i];
++    }
++    env->uncached_cpsr = (env->uncached_cpsr & ~0x1fu) | (cpsr & 0x1fu);
++    env->thumb = (cpsr >> 5) & 1;
++    env->NF = (cpsr >> 31) & 1 ? 0x80000000u : 0;
++    env->ZF = (cpsr >> 30) & 1 ? 0x40000000u : 0;
++    env->CF = (cpsr >> 29) & 1;
++    env->VF = (cpsr >> 28) & 1 ? 0x80000000u : 0;
++}
++
++static void gb_fill_vfp(CPUArchState *env, void *buf)
++{
++    struct gb_arm_vfp *f = buf;
++    int i;
++
++    memset(f, 0, sizeof(*f));
++    for (i = 0; i < 32; i++) {
++        f->dregs[i] = env->vfp.zregs[i >> 1].d[i & 1];
++    }
++    f->fpscr = vfp_get_fpscr(env);
++}
++
++static void gb_load_vfp(CPUArchState *env, const void *buf)
++{
++    const struct gb_arm_vfp *f = buf;
++    int i;
++
++    for (i = 0; i < 32; i++) {
++        env->vfp.zregs[i >> 1].d[i & 1] = f->dregs[i];
++    }
++    vfp_set_fpscr(env, f->fpscr);
++}
++
++static void gb_collect_syscall_args(CPUArchState *env, uint64_t out[6])
++{
++    int i;
++
++    for (i = 0; i < 6; i++) {
++        out[i] = env->regs[i];
++    }
++}
++
++static void gb_store_syscall_ret(CPUArchState *env, int64_t ret)
++{
++    env->regs[0] = (uint32_t)ret;
++}
++
++#else
++#define GB_GREGS_BYTES ((size_t)0)
++#define GB_VFP_BYTES   ((size_t)0)
++static void gb_fill_gregs(CPUArchState *env, void *buf)
++{
++    memset(buf, 0, GB_DBG_REGS_MAX);
++}
++static void gb_load_gregs(CPUArchState *env, const void *buf) { }
++static void gb_fill_vfp(CPUArchState *env, void *buf) { }
++static void gb_load_vfp(CPUArchState *env, const void *buf) { }
++static void gb_collect_syscall_args(CPUArchState *env, uint64_t out[6])
++{
++    memset(out, 0, sizeof(uint64_t) * 6);
++}
++static void gb_store_syscall_ret(CPUArchState *env, int64_t ret) { }
++#endif
++
++size_t gb_dbg_regs_size(void)
++{
++    return GB_GREGS_BYTES;
++}
++
++static size_t gb_vfp_size(void)
++{
++    return GB_VFP_BYTES;
++}
++
++/* ==================== 快照管理 ==================== */
++
++static __thread struct gb_dbg_shm *gb_self;
++static __thread char gb_self_path[256];
++static __thread pid_t gb_self_pid;
++static __thread pid_t gb_self_tid;
++static unsigned gb_poll_tick;
++/* 快照建立失败后彻底关闭轮询，避免无通道时每个 TB 重复尝试 */
++static int gb_poll_off;
++
++static struct gb_dbg_shm *gb_peer;
++static pid_t gb_peer_pid;
++static uint32_t gb_seen_stop;
++
++static const char *gb_dbg_dir(void)
++{
++    const char *d = getenv("GB_DBG_DIR");
++    return (d && *d) ? d : "/dev/shm";
++}
++
++static void gb_self_path_build(char *buf, size_t n, pid_t pid, pid_t tid)
++{
++    if (pid == tid) {
++        snprintf(buf, n, "%s/gb-dbg-%d.shm", gb_dbg_dir(), (int)pid);
++    } else {
++        snprintf(buf, n, "%s/gb-dbg-%d-%d.shm", gb_dbg_dir(), (int)pid, (int)tid);
++    }
++}
++
++void gb_dbg_set_exit_status(int code)
++{
++    if (gb_self && gb_self->traced) {
++        gb_self->exit_code = (uint32_t)(code & 0xff);
++        gb_self->exiting = 1;
++        gb_self->state = GB_DBG_STATE_EXITED;
++        gb_self->stop_seq++;
++        __sync_synchronize();
++    }
++}
++
++void gb_dbg_cleanup(void)
++{
++    if (gb_self) {
++        munmap(gb_self, GB_DBG_SHM_SIZE);
++        gb_self = NULL;
++    }
++    if (gb_self_path[0]) {
++        unlink(gb_self_path);
++        gb_self_path[0] = '\0';
++    }
++}
++
++/* 回收已退出进程遗留的快照 */
++static void gb_dbg_gc(void)
++{
++    DIR *d = opendir(gb_dbg_dir());
++    struct dirent *e;
++    char path[320];
++    int pid, tid;
++
++    if (!d) {
++        return;
++    }
++    while ((e = readdir(d)) != NULL) {
++        tid = 0;
++        if (sscanf(e->d_name, "gb-dbg-%d-%d.shm", &pid, &tid) != 2) {
++            if (sscanf(e->d_name, "gb-dbg-%d.shm", &pid) != 1) {
++                continue;
++            }
++        }
++        if (pid == (int)getpid()) {
++            continue;
++        }
++        if (tid && kill(tid, 0) == 0) {
++            continue;
++        }
++        if (!tid && (kill(pid, 0) == 0 || errno != ESRCH)) {
++            continue;
++        }
++        snprintf(path, sizeof(path), "%s/%s", gb_dbg_dir(), e->d_name);
++        unlink(path);
++    }
++    closedir(d);
++}
++
++void gb_dbg_init(void)
++{
++    int fd;
++    void *p;
++    pid_t tid;
++    struct gb_dbg_shm *reuse = NULL;
++
++    if (gb_self) {
++        munmap(gb_self, GB_DBG_SHM_SIZE);
++        gb_self = NULL;
++    }
++    /* fork/clone 会继承 tracer 侧状态，子进程必须清空 */
++    if (gb_peer) {
++        munmap(gb_peer, GB_DBG_SHM_SIZE);
++        gb_peer = NULL;
++        gb_peer_pid = 0;
++        gb_seen_stop = 0;
++    }
++
++    gb_self_pid = getpid();
++    tid = gb_gettid();
++    gb_self_tid = tid;
++    gb_self_path_build(gb_self_path, sizeof(gb_self_path), gb_self_pid, tid);
++
++    if (gb_self_pid == tid) {
++        gb_dbg_gc();
++    }
++
++    /* exec 重入：已有同 tid 快照且处于 traced 状态时复用，保留 tracer 关系 */
++    fd = open(gb_self_path, O_RDWR | O_CLOEXEC, 0);
++    if (fd >= 0) {
++        p = mmap(NULL, GB_DBG_SHM_SIZE, PROT_READ | PROT_WRITE,
++                 MAP_SHARED, fd, 0);
++        close(fd);
++        if (p != MAP_FAILED) {
++            struct gb_dbg_shm *q = p;
++            if (q->magic == GB_DBG_MAGIC && q->version == GB_DBG_VERSION &&
++                q->host_tid == (uint32_t)tid && q->traced) {
++                reuse = q;
++            } else {
++                munmap(p, GB_DBG_SHM_SIZE);
++            }
++        }
++    }
++
++    if (reuse) {
++        gb_self = reuse;
++        gb_self->host_pid = (uint32_t)gb_self_pid;
++        gb_self->host_ppid = (uint32_t)getppid();
++        gb_self->guest_pid = (uint32_t)gb_self_pid;
++        gb_self->guest_tid = (uint32_t)tid;
++        /* exec 语义：旧映像结束，向 tracer 报告 PTRACE_EVENT_EXEC */
++        gb_self->stop_reason = GB_DBG_STOP_EVENT;
++        gb_self->event_msg = GB_DBG_EVENT_EXEC;
++        gb_self->stop_sig = SIGTRAP;
++        gb_self->state = GB_DBG_STATE_STOPPED;
++        gb_self->stop_seq++;
++        __sync_synchronize();
++        if (gb_self_pid == tid) {
++            atexit(gb_dbg_cleanup);
++        }
++        return;
++    }
++
++    fd = open(gb_self_path, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
++    if (fd < 0) {
++        return;
++    }
++    if (ftruncate(fd, GB_DBG_SHM_SIZE) != 0) {
++        close(fd);
++        return;
++    }
++    p = mmap(NULL, GB_DBG_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
++    close(fd);
++    if (p == MAP_FAILED) {
++        return;
++    }
++
++    gb_self = p;
++    memset(gb_self, 0, GB_DBG_SHM_SIZE);
++    gb_self->magic = GB_DBG_MAGIC;
++    gb_self->version = GB_DBG_VERSION;
++    gb_self->host_pid = (uint32_t)gb_self_pid;
++    gb_self->host_tid = (uint32_t)tid;
++    gb_self->host_ppid = (uint32_t)getppid();
++    /* linux-user 未虚拟化 pid 命名空间，guest 看到的 pid/tid 即宿主值 */
++    gb_self->guest_pid = (uint32_t)gb_self_pid;
++    gb_self->guest_tid = (uint32_t)tid;
++    gb_self->state = GB_DBG_STATE_RUNNING;
++    gb_self->stop_sig = SIGSTOP;
++    __sync_synchronize();
++
++    if (gb_self_pid == tid) {
++        atexit(gb_dbg_cleanup);
++    }
++}
++
++void gb_dbg_on_exec(void)
++{
++    /* execve 后地址空间重置换，快照仍然有效，只需重新发布 exec 事件 */
++    if (gb_self && gb_self->traced) {
++        gb_self->stop_reason = GB_DBG_STOP_EVENT;
++        gb_self->event_msg = GB_DBG_EVENT_EXEC;
++        gb_self->stop_sig = SIGTRAP;
++        gb_self->state = GB_DBG_STATE_STOPPED;
++        gb_self->stop_seq++;
++        __sync_synchronize();
++    }
++}
++
++void gb_dbg_set_traceme(void)
++{
++    if (!gb_self || gb_self_tid != gb_gettid() ||
++        gb_self->host_tid != (uint32_t)gb_gettid()) {
++        gb_dbg_init();
++        if (!gb_self) {
++            return;
++        }
++    }
++    /*
++     * 只登记请求；真正的 SIGTRAP 停止在下一个 TB 边界的 poll 中发布，
++     * 这样父进程 wait 拿到状态时 tracee 已经能在停止态服务通道请求。
++     */
++    gb_self->traceme = 1;
++    gb_self->traced = 0;
++    gb_self->host_ppid = (uint32_t)getppid();
++    __sync_synchronize();
++}
++
++/* ==================== tracee 侧：停止与恢复 ==================== */
++
++static void gb_publish_stop(CPUArchState *env, uint32_t reason, int sig)
++{
++    gb_fill_gregs(env, gb_self->regs);
++    if (gb_vfp_size()) {
++        gb_fill_vfp(env, gb_self->vfp);
++    }
++    gb_self->reg_dirty = 0;
++    gb_self->guest_base = (uint64_t)guest_base;
++    gb_self->stop_reason = reason;
++    gb_self->stop_sig = (uint32_t)sig;
++    gb_self->state = GB_DBG_STATE_STOPPED;
++    gb_self->stop_seq++;
++    __sync_synchronize();
++}
++
++static void gb_apply_tracer_regs(CPUArchState *env)
++{
++    if (!gb_self->reg_dirty) {
++        return;
++    }
++    gb_load_gregs(env, gb_self->regs);
++    if (gb_vfp_size()) {
++        gb_load_vfp(env, gb_self->vfp);
++    }
++    gb_self->reg_dirty = 0;
++}
++
++/*
++ * 指令级单步：不能用 cpu->singlestep_enabled（TCG 会抬 EXCP_DEBUG，
++ * linux-user 的 cpu_loop 无该分支，guest 会被直接打死）。改用一次性的
++ * cflags_next_tb：低位 CF_COUNT_MASK=1 让下一个 TB 只翻译 1 条指令，
++ * CF_NO_GOTO_TB 防止跳转链把控制权带离 TB 边界。
++ */
++static void gb_ss_arm(CPUState *cs)
++{
++    cs->cflags_next_tb = (int32_t)((curr_cflags(cs) & ~CF_COUNT_MASK) |
++                                   CF_NO_GOTO_TB | 1);
++}
++
++static void gb_set_singlestep(CPUArchState *env, int on)
++{
++    CPUState *cs = env_cpu(env);
++
++    if (on) {
++        gb_self->singlestep = 1;
++        gb_self->ss_skip = 1;
++        gb_ss_arm(cs);
++    } else {
++        gb_self->singlestep = 0;
++        gb_self->ss_skip = 0;
++        cs->cflags_next_tb = -1;
++    }
++}
++
++/*
++ * 停止态服务循环：处理 tracer 请求与宿主信号，直到收到恢复类命令。
++ * 返回恢复方式（>=0），-1 表示超时自动放行。
++ */
++static int gb_serve_stopped(CPUArchState *env, uint32_t seq)
++{
++    sigset_t blk, old;
++    struct timespec zero = { 0, 0 };
++    siginfo_t si;
++    time_t deadline = time(NULL) + 30;
++    int mask_set = 0, mode = -1, sig = 0;
++
++    sigfillset(&blk);
++    sigdelset(&blk, SIGKILL);
++    sigdelset(&blk, SIGSTOP);
++    if (sigprocmask(SIG_BLOCK, &blk, &old) == 0) {
++        mask_set = 1;
++    }
++
++    for (;;) {
++        /* 1. 捕获停止期间到达的宿主信号，作为 signal-delivery-stop 呈现 */
++        for (;;) {
++            int s;
++
++            memset(&si, 0, sizeof(si));
++            s = sigtimedwait(&blk, &si, &zero);
++            if (s <= 0) {
++                break;
++            }
++            if (gb_self->pending_nr < GB_DBG_SIGQ_MAX) {
++                struct gb_dbg_siginfo *q = &gb_self->sigq[gb_self->pending_nr];
++
++                q->signo = s;
++                memcpy(q->si, &si, MIN(sizeof(si), (size_t)GB_DBG_SIGINFO_MAX));
++                gb_self->pending_nr++;
++            }
++            gb_publish_stop(env, GB_DBG_STOP_SIGNAL, s);
++        }
++
++        /* 2. 处理 tracer 请求 */
++        if (gb_self->seq != gb_self->rsp_seq) {
++            uint32_t s2 = gb_self->seq;
++            uint32_t cmd = gb_self->cmd;
++
++            switch (cmd) {
++            case GB_DBG_CMD_CONT:
++            case GB_DBG_CMD_SYSCALL:
++            case GB_DBG_CMD_SINGLESTEP:
++            case GB_DBG_CMD_DETACH:
++                gb_apply_tracer_regs(env);
++                sig = (int)gb_self->resume_sig;
++                if (cmd == GB_DBG_CMD_DETACH) {
++                    gb_self->state = GB_DBG_STATE_DETACHED;
++                    gb_self->traced = 0;
++                    gb_set_singlestep(env, 0);
++                    mode = -2;
++                } else if (cmd == GB_DBG_CMD_SYSCALL) {
++                    gb_self->syscall_stop = 1;
++                    gb_self->in_syscall = 0;
++                    gb_set_singlestep(env, 0);
++                    mode = GB_DBG_RESUME_SYSCALL;
++                } else if (cmd == GB_DBG_CMD_SINGLESTEP) {
++                    gb_self->syscall_stop = 0;
++                    gb_set_singlestep(env, 1);
++                    mode = GB_DBG_RESUME_SINGLESTEP;
++                } else {
++                    gb_self->syscall_stop = 0;
++                    gb_set_singlestep(env, 0);
++                    mode = GB_DBG_RESUME_CONT;
++                }
++                gb_self->ret = 0;
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                goto out;
++
++            case GB_DBG_CMD_KILL:
++                gb_self->ret = 0;
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                gb_self->state = GB_DBG_STATE_EXITED;
++                gb_self->exit_code = 0;
++                gb_self->stop_seq++;
++                mode = -2;
++                goto out;
++
++            case GB_DBG_CMD_INTERRUPT:
++                gb_self->ret = 0;
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++
++            case GB_DBG_CMD_PEEK:
++            case GB_DBG_CMD_POKE: {
++                uint32_t len = gb_self->len;
++
++                if (len == 0 || len > GB_DBG_MEM_MAX) {
++                    gb_self->ret = -EINVAL;
++                } else if (cmd == GB_DBG_CMD_PEEK) {
++                    memcpy(gb_self->mem,
++                           g2h_untagged((abi_ulong)gb_self->addr), len);
++                    gb_self->ret = (int32_t)len;
++                } else {
++                    memcpy(g2h_untagged((abi_ulong)gb_self->addr),
++                           gb_self->mem, len);
++                    gb_self->ret = (int32_t)len;
++                }
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++            }
++
++            case GB_DBG_CMD_GETREGSET:
++            case GB_DBG_CMD_SETREGSET: {
++                uint32_t rs = gb_self->regset;
++                uint32_t len = gb_self->regset_len;
++
++                if (rs == GB_NT_PRSTATUS) {
++                    if (len < GB_GREGS_BYTES) {
++                        gb_self->ret = -EINVAL;
++                    } else if (cmd == GB_DBG_CMD_GETREGSET) {
++                        gb_fill_gregs(env, gb_self->regs);
++                        gb_self->regset_len = GB_GREGS_BYTES;
++                        gb_self->ret = 0;
++                    } else {
++                        gb_load_gregs(env, gb_self->regs);
++                        gb_self->ret = 0;
++                    }
++                } else if (rs == GB_NT_PRFPREG || rs == GB_NT_ARM_VFP) {
++                    size_t vsz = gb_vfp_size();
++
++                    if (vsz == 0) {
++                        gb_self->ret = -ENODEV;
++                    } else if (len < vsz) {
++                        gb_self->ret = -EINVAL;
++                    } else if (cmd == GB_DBG_CMD_GETREGSET) {
++                        gb_fill_vfp(env, gb_self->vfp);
++                        gb_self->regset_len = vsz;
++                        gb_self->ret = 0;
++                    } else {
++                        gb_load_vfp(env, gb_self->vfp);
++                        gb_self->ret = 0;
++                    }
++                } else {
++                    gb_self->ret = -EINVAL;
++                }
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++            }
++
++            case GB_DBG_CMD_GETSIG: {
++                uint32_t i = gb_self->regset;   /* 复用为队列下标 */
++
++                if (i >= gb_self->pending_nr) {
++                    gb_self->ret = -EINVAL;
++                } else {
++                    memset(gb_self->mem, 0, GB_DBG_MEM_MAX);
++                    memcpy(gb_self->mem, gb_self->sigq[i].si,
++                           MIN((size_t)GB_DBG_SIGINFO_MAX, (size_t)GB_DBG_MEM_MAX));
++                    gb_self->ret = 0;
++                }
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++            }
++
++            case GB_DBG_CMD_SETSIG:
++                memcpy(gb_self->sigq[0].si, gb_self->mem,
++                       MIN((size_t)GB_DBG_SIGINFO_MAX, (size_t)GB_DBG_MEM_MAX));
++                gb_self->ret = 0;
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++
++            case GB_DBG_CMD_SETSIGMASK:
++                /* 只允许在停止态收紧/放宽非致命信号，KILL/STOP 保持不可阻塞 */
++                gb_self->ret = 0;
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++
++            default:
++                gb_self->ret = -EINVAL;
++                __sync_synchronize();
++                gb_self->rsp_seq = s2;
++                break;
++            }
++        }
++
++        if (time(NULL) > deadline) {
++            gb_self->state = GB_DBG_STATE_RUNNING;
++            gb_self->traced = 0;
++            mode = -1;
++            goto out;
++        }
++        usleep(100);
++    }
++
++out:
++    if (mask_set) {
++        sigprocmask(SIG_SETMASK, &old, NULL);
++    }
++    if (mode >= 0 && sig > 0) {
++        /* 恢复后按 tracer 指定的信号递送给 guest */
++        raise(sig);
++    } else if (mode >= 0) {
++        /* 未消费的待递送信号在恢复后补发 */
++        uint32_t i;
++
++        for (i = 0; i < gb_self->pending_nr; i++) {
++            raise(gb_self->sigq[i].signo);
++        }
++    }
++    if (mode >= 0) {
++        gb_self->pending_nr = 0;
++        if (gb_self->state == GB_DBG_STATE_STOPPED) {
++            gb_self->state = GB_DBG_STATE_RUNNING;
++        }
++    }
++    (void)seq;
++    return mode;
++}
++
++void gb_dbg_poll(void *envp)
++{
++    CPUArchState *env = envp;
++    uint32_t seq, cmd;
++
++    if (gb_poll_off) {
++        return;
++    }
++    if (!gb_self) {
++        gb_dbg_init();
++        if (!gb_self) {
++            gb_poll_off = 1;
++            return;
++        }
++    }
++
++    /* 每 4096 个 TB 校验线程身份，覆盖 fork/clone 继承快照的情形 */
++    if ((++gb_poll_tick & 0x3F) == 0 && gb_gettid() != gb_self_tid) {
++        gb_dbg_init();
++        if (!gb_self) {
++            return;
++        }
++    }
++
++    /* PTRACE_TRACEME 请求：在 TB 边界发布 SIGTRAP 停并进入服务循环 */
++    if (gb_self->traceme && !gb_self->traced) {
++        gb_self->traced = 1;
++        gb_publish_stop(env, GB_DBG_STOP_TRACEME, SIGTRAP);
++        gb_self->ret = 0;
++        __sync_synchronize();
++        gb_self->rsp_seq = gb_self->seq;
++        gb_serve_stopped(env, gb_self->seq);
++        return;
++    }
++
++    if (gb_self->seq == gb_self->rsp_seq) {
++        if ((gb_poll_tick & 0xFF) == 0) {
++            gb_self->guest_base = (uint64_t)guest_base;
++        }
++        /* 单步：跳过一次 TB 后停下；每个 TB 边界都重新武装 1 条指令的限制 */
++        if (gb_self->singlestep && gb_self->traced) {
++            if (gb_self->ss_skip) {
++                gb_self->ss_skip = 0;
++                gb_ss_arm(env_cpu(env));
++            } else {
++                gb_set_singlestep(env, 0);
++                gb_publish_stop(env, GB_DBG_STOP_SINGLESTEP, SIGTRAP);
++                gb_self->ret = 0;
++                __sync_synchronize();
++                gb_self->rsp_seq = gb_self->seq;
++                gb_serve_stopped(env, gb_self->seq);
++            }
++        }
++        return;
++    }
++
++    seq = gb_self->seq;
++    cmd = gb_self->cmd;
++
++    if (cmd == GB_DBG_CMD_STOP) {
++        gb_self->traced = 1;
++        gb_publish_stop(env, GB_DBG_STOP_ATTACH, SIGSTOP);
++        gb_self->ret = 0;
++        __sync_synchronize();
++        gb_self->rsp_seq = seq;
++        gb_serve_stopped(env, seq);
++        return;
++    }
++
++    /*
++     * 运行态异步中断（PTRACE_INTERRUPT）与强制终止（PTRACE_KILL）：
++     * tracer 在 tracee 未停止时下发，直接在 TB 边界应答并进入停止态。
++     */
++    if (cmd == GB_DBG_CMD_INTERRUPT) {
++        gb_self->traced = 1;
++        gb_publish_stop(env, GB_DBG_STOP_SIGNAL, SIGTRAP);
++        gb_self->ret = 0;
++        __sync_synchronize();
++        gb_self->rsp_seq = seq;
++        gb_serve_stopped(env, seq);
++        return;
++    }
++
++    if (cmd == GB_DBG_CMD_KILL) {
++        gb_self->ret = 0;
++        __sync_synchronize();
++        gb_self->rsp_seq = seq;
++        gb_self->state = GB_DBG_STATE_EXITED;
++        gb_self->traced = 0;
++        gb_self->exit_code = 0;
++        gb_self->stop_seq++;
++        _exit(0);
++    }
++
++    gb_self->ret = -EAGAIN;
++    __sync_synchronize();
++    gb_self->rsp_seq = seq;
++}
++
++int gb_dbg_syscall_entry(void *envp, int num)
++{
++    CPUArchState *env = envp;
++
++    if (!gb_self || !gb_self->traced || !gb_self->syscall_stop ||
++        gb_self->in_syscall) {
++        return num;
++    }
++
++    gb_self->in_syscall = 1;
++    gb_self->syscall_no = (uint32_t)num;
++    gb_collect_syscall_args(env, gb_self->syscall_args);
++    gb_publish_stop(env, GB_DBG_STOP_SYSCALL_ENTRY, SIGTRAP);
++    gb_serve_stopped(env, gb_self->seq);
++
++    /* tracer 可在 entry-stop 改号（例如置 -1 跳过该系统调用） */
++    if (gb_self->syscall_no != (uint32_t)num) {
++        return (int)gb_self->syscall_no;
++    }
++    return num;
++}
++
++void gb_dbg_syscall_exit(void *envp, int num, int64_t *ret)
++{
++    CPUArchState *env = envp;
++
++    if (!gb_self || !gb_self->traced || !gb_self->in_syscall ||
++        !gb_self->syscall_stop) {
++        return;
++    }
++
++    gb_self->in_syscall = 0;
++    gb_self->syscall_stop = 0;
++    gb_self->syscall_no = (uint32_t)num;
++    gb_self->syscall_ret = *ret;
++    gb_publish_stop(env, GB_DBG_STOP_SYSCALL_EXIT, SIGTRAP);
++    gb_serve_stopped(env, gb_self->seq);
++
++    if (gb_self->syscall_ret != *ret) {
++        *ret = gb_self->syscall_ret;
++        gb_store_syscall_ret(env, *ret);
++    }
++}
++
++/* ==================== tracer 侧 ==================== */
++
++static int gb_chan_request(uint32_t cmd, int timeout_ms)
++{
++    uint32_t seq;
++    int waited = 0;
++
++    if (!gb_peer) {
++        return -1;
++    }
++    seq = gb_peer->seq + 1;
++    gb_peer->cmd = cmd;
++    __sync_synchronize();
++    gb_peer->seq = seq;
++    __sync_synchronize();
++
++    while (gb_peer->rsp_seq != seq) {
++        if (waited >= timeout_ms) {
++            return -1;
++        }
++        usleep(200);
++        waited++;
++    }
++    return gb_peer->ret;
++}
++
++static int gb_peer_adopt(int fd, int pid)
++{
++    void *p = mmap(NULL, GB_DBG_SHM_SIZE, PROT_READ | PROT_WRITE,
++                   MAP_SHARED, fd, 0);
++
++    if (p == MAP_FAILED) {
++        return -1;
++    }
++    if (((struct gb_dbg_shm *)p)->magic != GB_DBG_MAGIC ||
++        ((struct gb_dbg_shm *)p)->version != GB_DBG_VERSION ||
++        ((struct gb_dbg_shm *)p)->state == GB_DBG_STATE_DETACHED) {
++        munmap(p, GB_DBG_SHM_SIZE);
++        return -1;
++    }
++    gb_peer = p;
++    gb_peer_pid = pid;
++    gb_seen_stop = gb_peer->stop_seq;
++    return 0;
++}
++
++int gb_dbg_chan_open(int pid)
++{
++    char path[256];
++    int fd;
++
++    if (gb_peer) {
++        gb_dbg_chan_close();
++    }
++
++    /* 1. 主线程：gb-dbg-<pid>.shm */
++    snprintf(path, sizeof(path), "%s/gb-dbg-%d.shm", gb_dbg_dir(), pid);
++    fd = open(path, O_RDWR | O_CLOEXEC, 0);
++    if (fd >= 0) {
++        int rc = gb_peer_adopt(fd, pid);
++        close(fd);
++        if (rc == 0) {
++            return 0;
++        }
++    }
++
++    /* 2. 子线程：gb-dbg-<pid>-<tid>.shm */
++    snprintf(path, sizeof(path), "%s/gb-dbg-%d-%d.shm", gb_dbg_dir(), pid, pid);
++    fd = open(path, O_RDWR | O_CLOEXEC, 0);
++    if (fd >= 0) {
++        int rc = gb_peer_adopt(fd, pid);
++        close(fd);
++        if (rc == 0) {
++            return 0;
++        }
++    }
++
++    /* 3. 扫描：按 guest_pid / guest_tid 匹配（兼容 pid 虚拟化的将来实现） */
++    {
++        DIR *d = opendir(gb_dbg_dir());
++        struct dirent *e;
++
++        if (d) {
++            while ((e = readdir(d)) != NULL) {
++                struct gb_dbg_shm *p;
++                void *m;
++
++                if (strncmp(e->d_name, "gb-dbg-", 7) != 0) {
++                    continue;
++                }
++                snprintf(path, sizeof(path), "%s/%s", gb_dbg_dir(), e->d_name);
++                fd = open(path, O_RDWR | O_CLOEXEC, 0);
++                if (fd < 0) {
++                    continue;
++                }
++                m = mmap(NULL, GB_DBG_SHM_SIZE, PROT_READ | PROT_WRITE,
++                         MAP_SHARED, fd, 0);
++                close(fd);
++                if (m == MAP_FAILED) {
++                    continue;
++                }
++                p = m;
++                if (p->magic == GB_DBG_MAGIC && p->version == GB_DBG_VERSION &&
++                    (p->guest_pid == (uint32_t)pid ||
++                     p->guest_tid == (uint32_t)pid)) {
++                    gb_peer = p;
++                    gb_peer_pid = (int)p->host_tid;
++                    gb_seen_stop = p->stop_seq;
++                    closedir(d);
++                    return 0;
++                }
++                munmap(m, GB_DBG_SHM_SIZE);
++            }
++            closedir(d);
++        }
++    }
++    return -1;
++}
++
++/*
++ * wait 模拟：linux-user 下 tracee 不是 tracer 的子进程，宿主 wait4 必然
++ * ECHILD，这里按快照状态合成 wait 状态。
++ */
++static int gb_status_from_peer(int *status)
++{
++    uint32_t reason = gb_peer->stop_reason;
++    int sig = (int)gb_peer->stop_sig;
++
++    switch (reason) {
++    case GB_DBG_STOP_ATTACH:
++        *status = 0x7f | ((SIGSTOP & 0xff) << 8);
++        return 0;
++    case GB_DBG_STOP_SIGNAL:
++        *status = 0x7f | ((sig & 0xff) << 8);
++        return 0;
++    case GB_DBG_STOP_SYSCALL_ENTRY:
++    case GB_DBG_STOP_SYSCALL_EXIT: {
++        int s = (gb_peer->options & GB_DBG_O_TRACESYSGOOD) ? 0x80 | SIGTRAP : SIGTRAP;
++
++        *status = 0x7f | ((s & 0xff) << 8);
++        return 0;
++    }
++    case GB_DBG_STOP_SINGLESTEP:
++    case GB_DBG_STOP_TRACEME:
++    case GB_DBG_STOP_EVENT:
++        *status = 0x7f | ((SIGTRAP & 0xff) << 8);
++        return 0;
++    default:
++        *status = 0x7f | ((SIGTRAP & 0xff) << 8);
++        return 0;
++    }
++}
++
++int gb_dbg_chan_wait(int *status)
++{
++    int waited = 0;
++
++    if (!gb_peer) {
++        return -1;
++    }
++    for (;;) {
++        uint32_t st = gb_peer->state;
++
++        if (st == GB_DBG_STATE_STOPPED && gb_peer->stop_seq != gb_seen_stop) {
++            gb_seen_stop = gb_peer->stop_seq;
++            return gb_status_from_peer(status);
++        }
++        if (st == GB_DBG_STATE_EXITED) {
++            *status = (int)(gb_peer->exit_code & 0xff) << 8;
++            gb_seen_stop = gb_peer->stop_seq;
++            return 0;
++        }
++        if (st == GB_DBG_STATE_DETACHED) {
++            *status = 0;
++            return 0;
++        }
++        if (waited >= 150000) {   /* 30s 上限 */
++            return -1;
++        }
++        usleep(200);
++        waited++;
++    }
++}
++
++/*
++ * PTRACE_TRACEME：子进程已在自己的快照里登记 traceme 与 ppid，
++ * 父进程 wait 时扫描目录找到该子并合成一次 SIGTRAP 停止。
++ */
++int gb_dbg_chan_traceme_wait(int pid, int *status)
++{
++    DIR *d;
++    struct dirent *e;
++    char path[320];
++    pid_t me = getpid();
++    int attempt;
++
++    if (pid > 0) {
++        /* 已从 wait 得到具体 pid，直接按普通通道语义处理 */
++        return -1;
++    }
++
++    /*
++     * TRACEME 子进程要到第一次 TB 边界才建立快照，父进程 wait 可能先到；
++     * 这里做短时轮询，避免父进程错过子进程的 SIGTRAP 停止。
++     */
++    for (attempt = 0; attempt < 100; attempt++) {
++        d = opendir(gb_dbg_dir());
++        if (!d) {
++            return -1;
++        }
++        while ((e = readdir(d)) != NULL) {
++            struct gb_dbg_shm *p;
++            void *m;
++            int fd;
++
++            if (strncmp(e->d_name, "gb-dbg-", 7) != 0) {
++                continue;
++            }
++            snprintf(path, sizeof(path), "%s/%s", gb_dbg_dir(), e->d_name);
++            fd = open(path, O_RDWR | O_CLOEXEC, 0);
++            if (fd < 0) {
++                continue;
++            }
++            m = mmap(NULL, GB_DBG_SHM_SIZE, PROT_READ | PROT_WRITE,
++                     MAP_SHARED, fd, 0);
++            close(fd);
++            if (m == MAP_FAILED) {
++                continue;
++            }
++            p = m;
++            if (p->magic == GB_DBG_MAGIC && p->version == GB_DBG_VERSION &&
++                p->traceme && p->host_ppid == (uint32_t)me &&
++                p->state == GB_DBG_STATE_STOPPED) {
++                if (gb_peer && gb_peer != p) {
++                    munmap(gb_peer, GB_DBG_SHM_SIZE);
++                }
++                gb_peer = p;
++                gb_peer_pid = (int)p->host_tid;
++                gb_seen_stop = p->stop_seq;
++                closedir(d);
++                *status = 0x7f | ((SIGTRAP & 0xff) << 8);
++                return gb_peer_pid;
++            }
++            munmap(m, GB_DBG_SHM_SIZE);
++        }
++        closedir(d);
++        usleep(5000);
++    }
++    return -1;
++}
++
++void gb_dbg_chan_reset_wait(void)
++{
++}
++
++int gb_dbg_chan_attach(void)
++{
++    if (!gb_peer) {
++        return -1;
++    }
++    gb_peer->traced = 1;
++    if (gb_chan_request(GB_DBG_CMD_STOP, 5000) < 0) {
++        return -1;
++    }
++    return gb_peer->state == GB_DBG_STATE_STOPPED ? 0 : -1;
++}
++
++int gb_dbg_chan_resume(int mode, int sig)
++{
++    uint32_t cmd;
++    int ret;
++
++    if (!gb_peer) {
++        return -1;
++    }
++    switch (mode) {
++    case GB_DBG_RESUME_SYSCALL:
++        cmd = GB_DBG_CMD_SYSCALL;
++        break;
++    case GB_DBG_RESUME_SINGLESTEP:
++        cmd = GB_DBG_CMD_SINGLESTEP;
++        break;
++    default:
++        cmd = GB_DBG_CMD_CONT;
++        break;
++    }
++    gb_peer->resume_mode = (uint32_t)mode;
++    gb_peer->resume_sig = (uint32_t)sig;
++    ret = gb_chan_request(cmd, 5000);
++    return ret < 0 ? -1 : 0;
++}
++
++int gb_dbg_chan_cont(int detach)
++{
++    int ret;
++
++    if (!gb_peer) {
++        return 0;
++    }
++    if (detach) {
++        ret = gb_chan_request(GB_DBG_CMD_DETACH, 5000);
++        gb_dbg_chan_close();
++        return ret < 0 ? -1 : 0;
++    }
++    return gb_dbg_chan_resume(GB_DBG_RESUME_CONT, 0);
++}
++
++int gb_dbg_chan_kill(void)
++{
++    int ret = gb_chan_request(GB_DBG_CMD_KILL, 5000);
++
++    return ret < 0 ? -1 : 0;
++}
++
++int gb_dbg_chan_interrupt(void)
++{
++    int ret = gb_chan_request(GB_DBG_CMD_INTERRUPT, 5000);
++
++    return ret < 0 ? -1 : 0;
++}
++
++int gb_dbg_chan_peek(unsigned long gaddr, void *buf, uint32_t len)
++{
++    int ret;
++
++    if (!gb_peer || len == 0 || len > GB_DBG_MEM_MAX) {
++        return -1;
++    }
++    gb_peer->addr = (uint64_t)gaddr;
++    gb_peer->len = len;
++    ret = gb_chan_request(GB_DBG_CMD_PEEK, 5000);
++    if (ret < 0) {
++        return ret;
++    }
++    memcpy(buf, gb_peer->mem, len);
++    return 0;
++}
++
++int gb_dbg_chan_poke(unsigned long gaddr, const void *buf, uint32_t len)
++{
++    int ret;
++
++    if (!gb_peer || len == 0 || len > GB_DBG_MEM_MAX) {
++        return -1;
++    }
++    gb_peer->addr = (uint64_t)gaddr;
++    gb_peer->len = len;
++    memcpy(gb_peer->mem, buf, len);
++    ret = gb_chan_request(GB_DBG_CMD_POKE, 5000);
++    return ret < 0 ? ret : 0;
++}
++
++void gb_dbg_chan_getregs(void *buf, size_t len)
++{
++    if (!gb_peer) {
++        return;
++    }
++    memcpy(buf, gb_peer->regs, MIN(len, sizeof(gb_peer->regs)));
++}
++
++void gb_dbg_chan_setregs(const void *buf, size_t len)
++{
++    if (!gb_peer) {
++        return;
++    }
++    memcpy(gb_peer->regs, buf, MIN(len, sizeof(gb_peer->regs)));
++    gb_peer->reg_dirty = 1;
++    __sync_synchronize();
++}
++
++int gb_dbg_chan_getregset(uint32_t regset, void *buf, uint32_t *len)
++{
++    if (!gb_peer) {
++        return -1;
++    }
++    if (regset == GB_NT_PRSTATUS) {
++        size_t n = GB_GREGS_BYTES;
++
++        if (*len < n) {
++            return -1;
++        }
++        memcpy(buf, gb_peer->regs, n);
++        *len = (uint32_t)n;
++        return 0;
++    }
++    if (regset == GB_NT_PRFPREG || regset == GB_NT_ARM_VFP) {
++        size_t n = gb_vfp_size();
++
++        if (n == 0) {
++            return -2;
++        }
++        if (*len < n) {
++            return -1;
++        }
++        memcpy(buf, gb_peer->vfp, n);
++        *len = (uint32_t)n;
++        return 0;
++    }
++    return -2;
++}
++
++int gb_dbg_chan_setregset(uint32_t regset, const void *buf, uint32_t len)
++{
++    if (!gb_peer) {
++        return -1;
++    }
++    if (regset == GB_NT_PRSTATUS) {
++        if (len < GB_GREGS_BYTES) {
++            return -1;
++        }
++        memcpy(gb_peer->regs, buf, GB_GREGS_BYTES);
++        gb_peer->reg_dirty = 1;
++        return 0;
++    }
++    if (regset == GB_NT_PRFPREG || regset == GB_NT_ARM_VFP) {
++        size_t n = gb_vfp_size();
++
++        if (n == 0) {
++            return -2;
++        }
++        if (len < n) {
++            return -1;
++        }
++        memcpy(gb_peer->vfp, buf, n);
++        gb_peer->reg_dirty = 1;
++        return 0;
++    }
++    return -2;
++}
++
++int gb_dbg_chan_set_options(uint32_t options)
++{
++    if (!gb_peer) {
++        return -1;
++    }
++    gb_peer->options = options;
++    __sync_synchronize();
++    return 0;
++}
++
++uint32_t gb_dbg_chan_get_options(void)
++{
++    return gb_peer ? gb_peer->options : 0;
++}
++
++int gb_dbg_chan_event_msg(uint32_t *msg)
++{
++    if (!gb_peer) {
++        return -1;
++    }
++    *msg = gb_peer->event_msg;
++    return 0;
++}
++
++int gb_dbg_chan_get_siginfo(void *host_si, size_t len)
++{
++    siginfo_t tmp;
++
++    if (!gb_peer) {
++        return -1;
++    }
++    if (gb_peer->pending_nr > 0) {
++        memcpy(host_si, gb_peer->sigq[0].si,
++               MIN(len, (size_t)GB_DBG_SIGINFO_MAX));
++        return 0;
++    }
++    if (gb_peer->state != GB_DBG_STATE_STOPPED) {
++        return -1;
++    }
++    memset(&tmp, 0, sizeof(tmp));
++    switch (gb_peer->stop_reason) {
++    case GB_DBG_STOP_SIGNAL:
++    case GB_DBG_STOP_ATTACH:
++        tmp.si_signo = gb_peer->stop_sig ? (int)gb_peer->stop_sig : SIGSTOP;
++        tmp.si_code = SI_USER;
++        tmp.si_pid = (pid_t)gb_peer->host_ppid;
++        break;
++    case GB_DBG_STOP_SYSCALL_ENTRY:
++    case GB_DBG_STOP_SYSCALL_EXIT:
++        tmp.si_signo = SIGTRAP;
++        tmp.si_code = SIGTRAP | 0x80;
++        break;
++    default:
++        tmp.si_signo = gb_peer->stop_sig ? (int)gb_peer->stop_sig : SIGTRAP;
++        tmp.si_code = SI_KERNEL;
++        break;
++    }
++    memcpy(host_si, &tmp, MIN(len, sizeof(tmp)));
++    return 0;
++}
++
++int gb_dbg_chan_put_siginfo(const void *host_si, size_t len)
++{
++    if (!gb_peer) {
++        return -1;
++    }
++    memcpy(gb_peer->sigq[0].si, host_si,
++           MIN(len, (size_t)GB_DBG_SIGINFO_MAX));
++    return 0;
++}
++
++int gb_dbg_chan_setsigmask(uint64_t mask)
++{
++    (void)mask;
++    return gb_peer ? 0 : -1;
++}
++
++uint64_t gb_dbg_chan_guest_base(void)
++{
++    return gb_peer ? gb_peer->guest_base : 0;
++}
++
++int gb_dbg_chan_pid(void)
++{
++    return gb_peer ? gb_peer_pid : -1;
++}
++
++int gb_dbg_chan_tracee_active(void)
++{
++    return gb_self != NULL;
++}
++
++int gb_dbg_chan_is_open(void)
++{
++    return gb_peer != NULL;
++}
++
++void gb_dbg_chan_close(void)
++{
++    if (gb_peer) {
++        munmap(gb_peer, GB_DBG_SHM_SIZE);
++        gb_peer = NULL;
++    }
++}
+--- /dev/null
++++ b/linux-user/gb-dbgchan.h
+@@ -0,0 +1,167 @@
++#ifndef GB_DBGCHAN_H
++#define GB_DBGCHAN_H
++
++#include <stdint.h>
++#include <stddef.h>
++#include <signal.h>
++
++/*
++ * GingerBox guest ptrace state channel, protocol v2.
++ *
++ * v1 只覆盖 ATTACH/CONT/DETACH/GETREGS/SETREGS/PEEK/POKE，且只实现 x86_64。
++ * v2 补齐：aarch64/arm 寄存器视图、regset、PEEKUSR/POKEUSR、线程级快照
++ * （按 guest pid/tid 定位）、信号队列与 GETSIGINFO/SETSIGINFO、SYSCALL 停靠、
++ * SINGLESTEP、TRACEME、SETOPTIONS 与 GETEVENTMSG。
++ */
++#define GB_DBG_MAGIC       0x47424443u   /* "GBDC" */
++#define GB_DBG_VERSION     2
++#define GB_DBG_SHM_SIZE    16384
++#define GB_DBG_REGS_MAX    1024
++#define GB_DBG_MEM_MAX     256
++#define GB_DBG_VFP_MAX     640
++#define GB_DBG_SIGQ_MAX    8
++#define GB_DBG_SIGINFO_MAX 128
++
++#define GB_DBG_STATE_RUNNING  0
++#define GB_DBG_STATE_STOPPED  1
++#define GB_DBG_STATE_DETACHED 2
++#define GB_DBG_STATE_EXITED   3
++
++/* 停止原因 */
++#define GB_DBG_STOP_NONE          0
++#define GB_DBG_STOP_ATTACH        1
++#define GB_DBG_STOP_SIGNAL        2
++#define GB_DBG_STOP_SYSCALL_ENTRY 3
++#define GB_DBG_STOP_SYSCALL_EXIT  4
++#define GB_DBG_STOP_SINGLESTEP    5
++#define GB_DBG_STOP_EVENT         6
++#define GB_DBG_STOP_EXIT          7
++#define GB_DBG_STOP_TRACEME       8
++
++/* 恢复方式 */
++#define GB_DBG_RESUME_CONT       0
++#define GB_DBG_RESUME_SYSCALL    1
++#define GB_DBG_RESUME_SINGLESTEP 2
++
++/* SETOPTIONS 位 */
++#define GB_DBG_O_TRACESYSGOOD 0x00000001u
++#define GB_DBG_O_TRACEFORK    0x00000002u
++#define GB_DBG_O_TRACEVFORK   0x00000004u
++#define GB_DBG_O_TRACECLONE   0x00000008u
++#define GB_DBG_O_TRACEEXEC    0x00000010u
++#define GB_DBG_O_TRACEEXIT    0x00000040u
++#define GB_DBG_O_EXITKILL     0x00100000u
++
++/* GETEVENTMSG 事件码 */
++#define GB_DBG_EVENT_EXEC 1u
++
++enum gb_dbg_cmd {
++    GB_DBG_CMD_NONE       = 0,
++    GB_DBG_CMD_STOP       = 1,
++    GB_DBG_CMD_CONT       = 2,
++    GB_DBG_CMD_DETACH     = 3,
++    GB_DBG_CMD_PEEK       = 4,
++    GB_DBG_CMD_POKE       = 5,
++    GB_DBG_CMD_SYSCALL    = 6,
++    GB_DBG_CMD_SINGLESTEP = 7,
++    GB_DBG_CMD_INTERRUPT  = 8,
++    GB_DBG_CMD_GETREGSET  = 9,
++    GB_DBG_CMD_SETREGSET  = 10,
++    GB_DBG_CMD_GETSIG     = 11,
++    GB_DBG_CMD_SETSIG     = 12,
++    GB_DBG_CMD_SETSIGMASK = 13,
++    GB_DBG_CMD_KILL       = 14,
++};
++
++struct gb_dbg_siginfo {
++    int32_t  signo;
++    uint32_t pad;
++    uint8_t  si[GB_DBG_SIGINFO_MAX];   /* 宿主 siginfo_t 原始拷贝 */
++};
++
++struct gb_dbg_shm {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t host_pid;
++    uint32_t host_tid;
++    uint32_t host_ppid;
++    uint32_t guest_pid;
++    uint32_t guest_tid;
++    uint32_t state;
++    uint32_t stop_reason;
++    uint32_t stop_sig;
++    uint32_t seq;
++    uint32_t rsp_seq;
++    uint32_t cmd;
++    int32_t  ret;
++    uint32_t reg_dirty;
++    uint32_t traced;
++    uint32_t traceme;
++    uint32_t exiting;
++    uint32_t options;
++    uint32_t resume_mode;
++    uint32_t resume_sig;
++    uint32_t singlestep;
++    uint32_t syscall_stop;
++    uint32_t in_syscall;
++    uint32_t event_msg;
++    uint32_t exit_code;
++    uint32_t pending_nr;
++    uint32_t syscall_no;
++    uint32_t regset;
++    uint32_t regset_len;
++    uint32_t rsp_ready;
++    uint32_t stop_seq;       /* 停止事件序号，tracer 据此消费 stop */
++    uint32_t ss_skip;        /* 单步：跳过恢复瞬间的那一次 poll */
++    int64_t  syscall_ret;
++    uint64_t syscall_args[6];
++    uint64_t guest_base;
++    uint64_t addr;
++    uint32_t len;
++    uint32_t pad2;
++    uint8_t  regs[GB_DBG_REGS_MAX];
++    uint8_t  vfp[GB_DBG_VFP_MAX];
++    uint8_t  mem[GB_DBG_MEM_MAX];
++    struct gb_dbg_siginfo sigq[GB_DBG_SIGQ_MAX];
++};
++
++/* tracee 侧 */
++void gb_dbg_init(void);
++void gb_dbg_cleanup(void);
++void gb_dbg_poll(void *env);
++int  gb_dbg_syscall_entry(void *env, int num);
++void gb_dbg_syscall_exit(void *env, int num, int64_t *ret);
++void gb_dbg_set_exit_status(int code);
++void gb_dbg_on_exec(void);
++void gb_dbg_set_traceme(void);
++
++/* tracer 侧 */
++int  gb_dbg_chan_open(int pid);
++int  gb_dbg_chan_attach(void);
++int  gb_dbg_chan_cont(int detach);
++int  gb_dbg_chan_resume(int mode, int sig);
++int  gb_dbg_chan_kill(void);
++int  gb_dbg_chan_interrupt(void);
++int  gb_dbg_chan_peek(unsigned long gaddr, void *buf, uint32_t len);
++int  gb_dbg_chan_poke(unsigned long gaddr, const void *buf, uint32_t len);
++size_t gb_dbg_regs_size(void);
++void gb_dbg_chan_getregs(void *buf, size_t len);
++void gb_dbg_chan_setregs(const void *buf, size_t len);
++int  gb_dbg_chan_getregset(uint32_t regset, void *buf, uint32_t *len);
++int  gb_dbg_chan_setregset(uint32_t regset, const void *buf, uint32_t len);
++uint64_t gb_dbg_chan_guest_base(void);
++int  gb_dbg_chan_tracee_active(void);
++int  gb_dbg_chan_is_open(void);
++int  gb_dbg_chan_wait(int *status);
++int  gb_dbg_chan_traceme_wait(int pid, int *status);
++void gb_dbg_chan_reset_wait(void);
++int  gb_dbg_chan_pid(void);
++int  gb_dbg_chan_set_options(uint32_t options);
++uint32_t gb_dbg_chan_get_options(void);
++int  gb_dbg_chan_event_msg(uint32_t *msg);
++int  gb_dbg_chan_get_siginfo(void *host_si, size_t len);
++int  gb_dbg_chan_put_siginfo(const void *host_si, size_t len);
++int  gb_dbg_chan_setsigmask(uint64_t mask);
++void gb_dbg_chan_close(void);
++
++#endif

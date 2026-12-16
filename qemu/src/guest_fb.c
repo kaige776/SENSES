@@ -9,7 +9,7 @@
 // Everything changed in QEMU is listed in NOTICE.
 //
 // Copyright (c) 2026 istratiitech <https://github.com/istratiitech>
-// Changed: 2026-08-29 … 2026-10-11
+// Changed: 2026-08-29 … 2026-12-03
 
 /* guest_fb.c — ioctl кадрового буфера для гостя.
  *
@@ -88,6 +88,10 @@
 /* 0x40044620 = _IOC_WRITE<<30 | 4<<16 | 'F'<<8 | 0x20. */
 #define GUEST_FBIO_WAITFORVSYNC 0x40044620u
 
+/* Samsung s3c-fb private ioctls issued by playlogos1 (_IO('F', 201) and an 0x14-byte _IOW('F', 209)); only answered, never acted on. */
+#define GUEST_S3CFB_OSD_START   0x000046c9u
+#define GUEST_S3CFB_WIN_SIZE    0x401446d1u
+
 /*
  * ★★★ Раскладка ГОСТЯ, а не хозяина.
  *
@@ -140,6 +144,54 @@ QEMU_BUILD_BUG_ON(sizeof(struct target_fb_fix_screeninfo) != 68);
  * каждый вызов был бы расточительством.
  */
 #define FB_BPP    16
+
+/*
+ * ★★ Samsung 2.x boot logo (playlogos1): 32-bit pixels in a "16 bpp" fb0.
+ *
+ * Symptom. The Samsung boot animation showed the top half of the picture as
+ * colour noise (every 4-byte pixel read as two 16-bit ones) and playlogos1 then
+ * aborted inside libQmageDecoder/libc a few frames in.
+ *
+ * Cause. playlogos1 sizes everything from the bits_per_pixel that
+ * FBIOGET_VSCREENINFO reports: the mmap of fb0, the malloc of the decode buffer
+ * and the memcpy of every frame are all xres*yres*(bpp/8) (24 is treated like 32:
+ * 4 bytes). libQmageDecoder, however, always writes 32-bit BGRA. Told "16 bpp"
+ * (what SurfaceFlinger and gralloc.default need, see the note on 565 above) the
+ * program allocates half of what the decoder writes: the heap is overrun (abort in
+ * libc) and only the first half of the bytes of a frame reach fb0.
+ *
+ * Fix. That one program is told the truth about the pixels it will write: 32 bpp,
+ * BGRA (B at bit 0, A at bit 24), line_length = 4 * xres. Every other process
+ * keeps getting RGB565, so the real composer and gralloc are untouched. The app
+ * shows fb0 as BGRA_8888 while the logo runs (GuestVm.logoFormat); the logo needs
+ * 4 * xres * yres bytes of fb0, which the stand's file always has (two 16-bit
+ * pages or more).
+ *
+ * The program is recognised by the file name of exec_path (the guest path was
+ * mapped into the tree, the tail is the name the firmware ships). GUEST_FB_LOGO32=0
+ * turns this off, GUEST_FB_LOGO32=1 forces it for every process (tests).
+ */
+#define FB_LOGO_PROGRAM "playlogos1"
+static int fb_bpp_done, fb_bpp32;
+
+static int fb_wide(void)
+{
+    if (!fb_bpp_done) {
+        const char *e = getenv("GUEST_FB_LOGO32");
+        const char *b = exec_path ? strrchr(exec_path, '/') : NULL;
+
+        fb_bpp_done = 1;
+        if (e && e[0] == '0') {
+            fb_bpp32 = 0;
+        } else if (e && e[0] == '1') {
+            fb_bpp32 = 1;
+        } else {
+            fb_bpp32 = exec_path &&
+                !strcmp(b ? b + 1 : exec_path, FB_LOGO_PROGRAM);
+        }
+    }
+    return fb_bpp32;
+}
 static int fb_geom_done;
 static int fb_w = 480, fb_h = 800, fb_mm_w = 56, fb_mm_h = 94;
 
@@ -152,6 +204,7 @@ static int fb_w = 480, fb_h = 800, fb_mm_w = 56, fb_mm_h = 94;
 #define FB_FLIP_MAGIC 0x50494c46u      /* «FLIP» little-endian */
 static const char *fb_flip;
 static int fb_pages = 1;
+static int fb_legacy2;                /* GUEST_FB_PAGES=2: ответ прежней сборки для 1.x, см. fb_geom_init */
 static int fb_page;
 
 static int env_int(const char *name, int dflt)
@@ -182,6 +235,23 @@ static void fb_geom_init(void)
     if (flip && flip[0] == '/') {
         fb_flip = flip;
         fb_pages = 2;
+    }
+    /*
+     * ★ GUEST_FB_PAGES=2 — ответ прежних переводчиков для Android 0.9 / 1.0 / 1.1.
+     * libagl этих выпусков просит yres_virtual = 2·yres и, получив отказ, пишет
+     * «page flipping not supported» и рисует в запасной буфер, который swapBuffers
+     * никуда не копирует: fb0 остаётся нулевым. Прежняя сборка (tools/patch_qemu_fb_yres.py)
+     * меняла ровно одно: yres_virtual = 2·yres в FBIOGET/FBIOPUT_VSCREENINFO. Всё
+     * остальное оставалось её штатным ответом: smem_len — четыре страницы 16 bpp (файл
+     * стенда, TreeFixer.makeFb), ypanstep 0, FBIOPAN_DISPLAY принимается без проверки и
+     * ничего не делает (вид гостя показывает страницу, что изменилась последней). Так и
+     * здесь; настоящее двухстраничное листание — только по GUEST_FB_FLIP (Р-144), и это
+     * другое. Включается приложением только там, где стояла та сборка: образы до 1.0 и
+     * Android 1.x универсального движка.
+     */
+    const char *pg = getenv("GUEST_FB_PAGES");
+    if (pg && atoi(pg) == 2) {
+        fb_legacy2 = 1;
     }
 }
 
@@ -322,14 +392,23 @@ static void fill_var(struct fb_var_screeninfo *v)
     v->yres = FB_H;
     v->xres_virtual = FB_W;
     /* Одна страница — без двойной буферизации; две — только по GUEST_FB_FLIP (Р-144, см. шапку). */
-    v->yres_virtual = FB_H * fb_pages;
+    v->yres_virtual = FB_H * (fb_legacy2 ? 2 : fb_pages);
     v->yoffset = (uint32_t)(fb_page * FB_H);
-    v->bits_per_pixel = FB_BPP;
-    /* RGB565: синий в младших битах, красный в старших — как на живом экране. */
-    v->red.offset = 11; v->red.length = 5;
-    v->green.offset = 5; v->green.length = 6;
-    v->blue.offset = 0; v->blue.length = 5;
-    v->transp.offset = 0; v->transp.length = 0;
+    if (fb_wide()) {
+        /* playlogos1 (see FB_LOGO_PROGRAM): BGRA_8888, what libQmageDecoder writes. */
+        v->bits_per_pixel = 32;
+        v->red.offset = 16; v->red.length = 8;
+        v->green.offset = 8; v->green.length = 8;
+        v->blue.offset = 0; v->blue.length = 8;
+        v->transp.offset = 24; v->transp.length = 8;
+    } else {
+        v->bits_per_pixel = FB_BPP;
+        /* RGB565: синий в младших битах, красный в старших — как на живом экране. */
+        v->red.offset = 11; v->red.length = 5;
+        v->green.offset = 5; v->green.length = 6;
+        v->blue.offset = 0; v->blue.length = 5;
+        v->transp.offset = 0; v->transp.length = 0;
+    }
     v->activate = FB_ACTIVATE_NOW;
     v->width = FB_MM_W;
     v->height = FB_MM_H;
@@ -416,11 +495,12 @@ static void fill_fix(struct target_fb_fix_screeninfo *f)
     memset(f, 0, sizeof *f);
     snprintf(f->id, sizeof f->id, "guestfb");
     f->smem_start = 0;                 /* физического адреса у нас нет */
-    f->smem_len = FB_W * FB_H * (FB_BPP / 8) * fb_pages;
+    int bytes = fb_wide() ? 4 : FB_BPP / 8;   /* playlogos1: 32-bit pixels, see FB_LOGO_PROGRAM */
+    f->smem_len = FB_W * FB_H * bytes * (fb_legacy2 ? 4 : fb_pages);
     f->ypanstep = fb_pages > 1 ? 1 : 0;   /* Р-144: листать можно только при двух страницах */
     f->type = FB_TYPE_PACKED_PIXELS;
     f->visual = FB_VISUAL_TRUECOLOR;
-    f->line_length = FB_W * (FB_BPP / 8);
+    f->line_length = FB_W * bytes;
     f->accel = FB_ACCEL_NONE;
 }
 
@@ -433,6 +513,8 @@ int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
     case FBIOPAN_DISPLAY:
     case GUEST_FBIO_WAITFORVSYNC:
     case FBIOBLANK:
+    case GUEST_S3CFB_OSD_START:
+    case GUEST_S3CFB_WIN_SIZE:
         break;
     default:
         return 0;                      /* не наш запрос */
@@ -497,6 +579,10 @@ int guest_fb_ioctl(int fd, unsigned long req, abi_ulong arg, abi_long *ret)
          */
         return 1;
     case FBIOBLANK:
+        return 1;
+    case GUEST_S3CFB_OSD_START:
+    case GUEST_S3CFB_WIN_SIZE:
+        /* Samsung s3c-fb private calls of playlogos1; nothing to start or size, it ignores the result. */
         return 1;
     }
     return 0;

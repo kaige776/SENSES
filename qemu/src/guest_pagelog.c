@@ -638,6 +638,16 @@ void guest_check_code(uint64_t start, uint64_t end, uint64_t lr, uint64_t pc)
  */
 int guest_no_smc(void)
 {
+#ifndef TARGET_ARM
+    /*
+     * ★ x86 (and any non-ARM guest): never. This mode stops QEMU from
+     * invalidating translated code on guest writes and trusts the guest to ask
+     * for it with ARM's cacheflush syscall. x86 has no such call (its I-cache is
+     * coherent, JITs just write and jump), so with this on an x86 JIT would run
+     * stale translations. The environment variable is ignored.
+     */
+    return 0;
+#else
     static int v = -1;
 
     if (v < 0) {
@@ -646,6 +656,7 @@ int guest_no_smc(void)
         v = (s && *s && *s != '0') ? 1 : 0;
     }
     return v;
+#endif
 }
 
 /*
