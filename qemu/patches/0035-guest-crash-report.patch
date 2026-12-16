@@ -93,7 +93,7 @@
  static G_NORETURN
  void dump_core_and_abort(CPUArchState *env, int target_sig)
  {
-@@ -770,6 +770,19 @@
+@@ -770,6 +770,24 @@
              target_sig, strsignal(host_sig), "core dumped" );
      }
  
@@ -101,6 +101,11 @@
 +    fprintf(stderr, "qemu: ★ гость упал, сигнал %d (%s); состояние процессора:\n",
 +            target_sig, strsignal(host_sig));
 +    cpu_dump_state(cpu, stderr, 0);
++    /* v0.55f: последние кадры binder — что именно мы отдали гостю. */
++    {
++        extern void guest_binder_frames_dump(void);
++        guest_binder_frames_dump();
++    }
 +#ifdef TARGET_ARM
 +    /* ⚠️ У Thumb младший бит адреса — признак режима, а не часть адреса. */
 +    guest_addr_bytes("LR", (unsigned long)env->regs[14] & ~1UL, 16, 6);

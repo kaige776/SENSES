@@ -99,6 +99,77 @@ static void blog_init(void)
 }
 
 /* Тревожное сообщение: пишется всегда, когда задан GUEST_BINDER_LOG. */
+/*
+ * v0.55f: снимок последних отданных гостю кадров binder.
+ *
+ * Гость падает на невыровненном указателе внутри Parcel (0x00100035), и по
+ * имеющимся логам не понять, что именно положили в Parcel мы, а что пришло от
+ * гостя: ptrev пишет только адреса теневых объектов демона. Держим 8 последних
+ * кадров и печатаем их из dump_core_and_abort, пока состояние цело.
+ */
+#define GB_FRAME_N 8
+struct gb_frame {
+    unsigned long long tptr, cookie;
+    unsigned pid, code, dsize;
+    char kind;
+    unsigned char head[32];
+};
+static struct gb_frame g_frames[GB_FRAME_N];
+static unsigned g_fidx;
+static unsigned g_align_warn;
+
+static void gb_frame_note(char kind, unsigned long long tptr, unsigned long long cookie,
+                          unsigned code, unsigned pid, unsigned dsize, const void *buf)
+{
+    struct gb_frame *f = &g_frames[g_fidx % GB_FRAME_N];
+
+    g_fidx++;
+    memset(f, 0, sizeof *f);
+    f->kind = kind;
+    f->tptr = tptr;
+    f->cookie = cookie;
+    f->code = code;
+    f->pid = pid;
+    f->dsize = dsize;
+    if (buf && dsize) {
+        memcpy(f->head, buf, dsize < sizeof f->head ? dsize : sizeof f->head);
+    }
+    if (((tptr | cookie) & 3ULL) && g_align_warn < 20) {
+        g_align_warn++;
+        fprintf(stderr,
+                "qemu: binder: НЕВЫРОВНЕННЫЙ указатель в кадре %c pid=%u code=0x%x "
+                "tptr=0x%llx cookie=0x%llx (гость получит адрес не по слову)\n",
+                kind, pid, code, tptr, cookie);
+        fflush(stderr);
+    }
+}
+
+void guest_binder_frames_dump(void)
+{
+    unsigned n = g_fidx < GB_FRAME_N ? g_fidx : GB_FRAME_N;
+    unsigned i;
+    int j;
+
+    if (!n) {
+        fprintf(stderr, "qemu: binder: кадров не отдавалось (fidx=0)\n");
+        fflush(stderr);
+        return;
+    }
+    fprintf(stderr, "qemu: binder: последние %u кадров из %u отданных:\n", n, g_fidx);
+    for (i = 0; i < n; i++) {
+        struct gb_frame *f = &g_frames[(g_fidx - n + i) % GB_FRAME_N];
+        fprintf(stderr, "qemu: binder[%u] %c pid=%u code=0x%x tptr=0x%llx cookie=0x%llx "
+                "dsize=%u align=%d head=",
+                i, f->kind, f->pid, f->code, f->tptr, f->cookie, f->dsize,
+                ((f->tptr | f->cookie) & 3ULL) ? 0 : 1);
+        for (j = 0; j < 32 && (unsigned)j < f->dsize; j++) {
+            fprintf(stderr, "%02x", f->head[j]);
+        }
+        fprintf(stderr, "\n");
+    }
+    fflush(stderr);
+}
+
 static void bwarn(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void bwarn(const char *fmt, ...)
 {
@@ -2056,6 +2127,9 @@ static int msg_to_br(struct thr *t, struct sess *s, uint8_t *msg, int *fds, int 
         // ★ Гостю отдаём ГОСТЕВЫЕ адреса.
         tr.data.ptr.buffer = h2g(buf);
         tr.data.ptr.offsets = h2g((uint8_t *)buf + gdsz);
+    gb_frame_note(h->type == SB_R_TRANSACTION ? 'R' : 'G',
+                  (unsigned long long)tr.target.ptr, (unsigned long long)tr.cookie,
+                  (unsigned)m->code, (unsigned)m->sender_pid, (unsigned)gdsz, buf);
         // v0.55c: блок ушёл гостю — запоминаем, что именно он получил.
         life_ev(h->type == SB_R_REPLY ? 'R' : 'G',
                 (uint64_t)(uintptr_t)buf, (uint64_t)(uintptr_t)tr.data.ptr.buffer,
